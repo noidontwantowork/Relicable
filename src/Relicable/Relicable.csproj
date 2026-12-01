@@ -1,0 +1,114 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Relicable 是 Dalamud 插件。本分支面向国服（XIVLauncherCN），因此不使用
+    Dalamud.NET.Sdk 的 NuGet 解析，而是直接引用本地 dev hook 里的程序集：
+      %APPDATA%\XIVLauncherCN\addon\Hooks\dev\
+    这样 FFXIVClientStructs / Lumina 与国服运行时同源。
+
+    构建（在仓库根目录执行）：
+      dotnet build .\Relicable\Relicable.csproj -c Debug -p:Platform=x64 `
+        -p:DalamudLibPath="$env:APPDATA\XIVLauncherCN\addon\Hooks\dev\"
+
+    只构建本项目。ECommons 以仓库根下的本地 clone 通过 ProjectReference 编译，
+    不要去重建工作区里的其它插件。
+  -->
+
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendPlatformToOutputPath>false</AppendPlatformToOutputPath>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <!-- Bumped by 0.0.0.1 each change so the dev plugin shows the update.
+         Release history lives in CHANGELOG.md, not in this file. -->
+    <Version>1.6.0.8</Version>
+    <AssemblyVersion>1.6.0.8</AssemblyVersion>
+    <FileVersion>1.6.0.8</FileVersion>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(DalamudLibPath)' == ''">
+    <DalamudLibPath>$(appdata)\XIVLauncherCN\addon\Hooks\dev\</DalamudLibPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="Dalamud">
+      <HintPath>$(DalamudLibPath)Dalamud.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Dalamud.Common">
+      <HintPath>$(DalamudLibPath)Dalamud.Common.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="FFXIVClientStructs">
+      <HintPath>$(DalamudLibPath)FFXIVClientStructs.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="InteropGenerator.Runtime">
+      <HintPath>$(DalamudLibPath)InteropGenerator.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Dalamud.Bindings.ImGui">
+      <HintPath>$(DalamudLibPath)Dalamud.Bindings.ImGui.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Lumina">
+      <HintPath>$(DalamudLibPath)Lumina.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Lumina.Excel">
+      <HintPath>$(DalamudLibPath)Lumina.Excel.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>$(DalamudLibPath)Newtonsoft.Json.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- ECommons 是仓库根下的本地 clone（.gitignore 已忽略）：
+           cd <repository root>
+           git clone https://github.com/NightmareXIV/ECommons.git
+         以 ProjectReference 直接编译，产物落在本仓库内，不重建工作区其它项目。 -->
+    <ProjectReference Include="..\ECommons\ECommons\ECommons.csproj">
+      <Private>true</Private>
+    </ProjectReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Objective data files shipped beside the plugin DLL. -->
+    <None Include="Data\relics\**\*.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <!-- qstxiv quest-path files (sequence-driven base-relic objectives). -->
+    <None Include="Data\questpaths\**\*.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <!-- Generated catalogues (tools/). mob_drop_items.json is the allowlist auto-discard is
+         gated on: absent, the plugin discards nothing. -->
+    <None Include="Data\catalogs\**\*.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Update="Relicable.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+  <!-- dev hook 目录里的卫星依赖不应随插件复制；运行时由 Dalamud 提供。 -->
+  <Target Name="StripDevHookCopyLocal" AfterTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <ReferenceCopyLocalPaths Remove="@(ReferenceCopyLocalPaths)"
+                               Condition="$([System.String]::Copy('%(FullPath)').Replace('\','/').Contains('/addon/Hooks/dev/'))" />
+    </ItemGroup>
+  </Target>
+
+</Project>
+
+
+

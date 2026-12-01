@@ -1,0 +1,15 @@
+{
+  // Atma stage: farm level-50 FATEs in Middle La Noscea (Zenith weapon equipped) until the zone's
+  // atma drops. One objective per zone (12 total); each completes when its own atma is held,
+  // so together they read complete exactly when the Jalzahn enhancement is possible.
+  // Item id / zone verified against Item.csv; aetheryte 52 = Summerford Farms (Aetheryte.csv).
+  "stage": "Atma",
+  "book": 0,
+  "id": "atma-middle-la-noscea",
+  "displayName": "白羊之魂晶（中拉诺西亚的临危受命）",
+  "steps": [
+    { "type": "AetheryteTeleport", "aetheryteId": 52 },
+    { "type": "ParticipateFate", "fateId": 0, "count": 1 }
+  ],
+  "completion": { "kind": "ItemCount", "itemId": 7856, "threshold": 1 }
+}

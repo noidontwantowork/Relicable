@@ -1,0 +1,12 @@
+{
+  "stage": "Animus",
+  "book": 1,
+  "id": "animus-1-amaljaa-thaumaturge",
+  "displayName": "蜥蜴人咒术法师（南萨纳兰）",
+  "steps": [
+    { "type": "AetheryteTeleport", "aetheryteId": 17 },
+    { "type": "MoveToFlag", "stopDistance": 3.0 },
+    { "type": "KillTarget", "targetName": "蜥蜴人咒术法师", "count": 3 }
+  ],
+  "completion": { "kind": "MonsterSlot", "slot": 0, "threshold": 3, "book": 1 }
+}

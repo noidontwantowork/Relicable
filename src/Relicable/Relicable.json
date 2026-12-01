@@ -1,0 +1,17 @@
+{
+  "Author": "OmegaJackie",
+  "Name": "Relicable",
+  "InternalName": "Relicable",
+  "AssemblyVersion": "1.6.0.8",
+  "Punchline": "自动推进黄道古武任务线",
+  "Description": "面向国服的黄道古武任务线工具，调度vnavmesh、Bossmod Reborn、Rotation Solver Reborn、Lifestream、AutoDuty、TextAdvance等第三方插件配合。警告：本插件仅能基本完成黄道古武全流程，目前正在优化中，可能会出现各类任务bug，修复可能需要大量时间。",
+  "ApplicableVersion": "any",
+  "RepoUrl": "https://github.com/noidontwantowork/Relicable",
+  "Tags": [
+    "relic",
+    "zodiac",
+    "automation"
+  ],
+  "LoadRequiredState": 0,
+  "CanUnloadAsync": false
+}

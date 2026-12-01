@@ -1,0 +1,15 @@
+{
+  // Atma stage: farm level-50 FATEs in Central Thanalan (Zenith weapon equipped) until the zone's
+  // atma drops. One objective per zone (12 total); each completes when its own atma is held,
+  // so together they read complete exactly when the Jalzahn enhancement is possible.
+  // Item id / zone verified against Item.csv; aetheryte 53 = Black Brush Station (Aetheryte.csv).
+  "stage": "Atma",
+  "book": 0,
+  "id": "atma-central-thanalan",
+  "displayName": "天秤之魂晶（中萨纳兰的临危受命）",
+  "steps": [
+    { "type": "AetheryteTeleport", "aetheryteId": 53 },
+    { "type": "ParticipateFate", "fateId": 0, "count": 1 }
+  ],
+  "completion": { "kind": "ItemCount", "itemId": 7861, "threshold": 1 }
+}

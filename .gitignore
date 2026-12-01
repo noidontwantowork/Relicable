@@ -1,0 +1,36 @@
+# ---------------------------------------------------------------------------
+# Relicable (CN fork)
+# ---------------------------------------------------------------------------
+
+# .NET build output
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+artifacts/
+*.dll
+*.pdb
+*.exe
+*.cache
+*.user
+*.suo
+*.userprefs
+*.log
+
+# Release staging / local archives
+/dist/
+*.zip
+
+# IDEs
+.vs/
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# OS cruft
+Thumbs.db
+ehthumbs.db
+desktop.ini
+.DS_Store

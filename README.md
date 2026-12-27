@@ -48,19 +48,25 @@ Relicable 仍在持续开发，任何人都可以免费安装使用。请预期�
 
 ## 安装
 
-### 从插件仓库安装（推荐）
+### 加入卫月插件库安装（推荐）
+
+把下面的库链添加到卫月，即可从插件列表里安装 **Relicable**：
 
 1. 游戏内运行 `/xlsettings` → **实验性功能**。
-2. 在 **自定义插件仓库** 下添加：
+2. 在 **自定义插件仓库** 下添加库链：
 
    ```
-   https://raw.githubusercontent.com/noidontwantowork/Relicable/main/repo.json
+   https://raw.githubusercontent.com/noidontwantowork/DalamudPlugins/main/pluginmaster.json
    ```
+
+   > 库的 GitHub 页面：<https://github.com/noidontwantowork/DalamudPlugins/blob/main/pluginmaster.json>
+   > （同一个库还收录了其他插件；只想加本插件，也可以直接添加本插件独立的仓库
+   > `https://raw.githubusercontent.com/noidontwantowork/Relicable/main/repo.json`。）
 
 3. **保存**，然后打开 `/xlplugins` 安装 **Relicable**。
 4. 运行 `/relic` 打开主窗口。
 
-本插件标记为测试版独占，可能需要在 `/xlsettings` → 实验性功能中启用 **获取插件的测试版本**。
+若在列表里看不到测试版本，请在 `/xlsettings` → 实验性功能中启用 **获取插件的测试版本**。
 
 ### 从源码构建
 
@@ -178,34 +184,42 @@ Relicable 版权所有 (C) 2026 OmegaJackie，以 [AGPL-3.0](LICENSE) 授权。
 4. **支持国服版兑换界面**
    国服 `ShopExchangeItem` 使用树形列表（`AtkComponentTreeList`），且节点类型编码为
    `1000 + ComponentType`（国际服为 `10000 +`），旧代码按普通列表与 `NodeType.Component`
-   查找，一个行都匹配不到。现在按树形列表读取行。
+   查找，一个行都匹配不到。现在按树形列表读取行（`Items.Count` / `StringValues[0]`），
+   不再把树形列表强转成普通列表调用行接口——那样会触发原生访问违例，让卫月直接崩溃。
 
 5. **按物品 ID 精确选行**
    用游戏内存 `AgentShop.ItemReceive[i].ItemId`（每行产出的天极武器）与当前职业的天极
    武器 ID 匹配，定位行号后用 `SelectItem` + `DispatchItemEvent` 选中，不再依赖猜测的
    行号或行文本。
 
-6. **兑换后先关闭界面再装备**
+6. **兑换触发改走窗口回调**
+   国服 `ShopExchangeItem` 窗口里没有真正的"兑换"按钮（唯一的按钮是职业筛选，按下去只会
+   把列表筛成当前职业），旧逻辑点按钮永远兑换不了。现在选好天极行后用窗口回调
+   `Callback.Fire(addon, true, 0, 行号, 1)` 触发兑换，并依次回退到双击行事件
+   （`ListItemDoubleClick`）与按钮兜底；兑换确认框（`ShopExchangeItemDialog`）照旧确认。
+   已移除"唯一可用按钮"兜底，避免误按筛选按钮。
+
+7. **兑换后先关闭界面再装备**
    兑换成功后，旧逻辑不关闭兑换窗口就开始换装，游戏持续报"现在无法更换装备"并刷屏。
    现在先关闭 `ShopExchangeItem` / `ShopExchangeItemDialog` / `ShopExchangeCurrency` 等
    窗口，确认窗口全部关闭后才开始装备天极。
 
 ### 三、阶段推进
 
-7. **基础古武判定按当前职业**
+8. **基础古武判定按当前职业**
    旧逻辑只要任意职业的古武任务在进行，就判定"当前职业还该做基础古武"，导致已完成初始
    古武的职业点击开始后报"初始古武已经完成，此职业没有起始阶段的工作"。现在按当前职业
    进行/已完成状态判断。
 
-8. **天极门控改为全量持有扫描**
+9. **天极门控改为全量持有扫描**
    基础古武完成后，游戏把完成的武器以**未装备**状态交还到背包/军械库。旧逻辑只看装备中
    的武器，误判天极已完成，直接跳去刷魂晶；而魂晶 FATE 只有在装备天极时才计数，结果
    永远刷不出。现在扫描全部持有位置，未天极时强制先完成天极兑换。
 
-9. **停止再开始不再跳过天极**
-   点"停止"再"开始"时，若天极已兑换但尚未穿上，启动阶段会先把天极武器装备到身上，
-   再进入魂晶阶段。
+10. **停止再开始不再跳过天极**
+    点"停止"再"开始"时，若天极已兑换但尚未穿上，启动阶段会先把天极武器装备到身上，
+    再进入魂晶阶段。
 
-10. **天极交易前把武器搬进背包**
+11. **天极交易前把武器搬进背包**
     冶炼炉交易列表只读取背包，旧逻辑可能把半成品留在军械库而交易窗口列不出。现在交易
     前会把本次要交易的目标武器移入背包。

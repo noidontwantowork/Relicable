@@ -9,6 +9,7 @@ using ECommons.UIHelpers.AddonMasterImplementations;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.FFXIV.Component.GUI;
+using FFXIVClientStructs.Interop;
 using Relicable.Data;
 using Relicable.Diagnostics;
 using Relicable.Model;
@@ -55,6 +56,8 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
     private const long OverallTimeoutMs = 180_000;
     private const long DiagMs = 5000;
     private const long BagMoveThrottleMs = 500;
+    private const long RowSelectRetryMs = 1200;
+    private const long ExchangeAttemptWaitMs = 2500;
 
     // 国服对象名优先，英文名兜底（同一客户端只有其中之一会命中）。
     private static readonly string[] FurnaceObjectNames = { ZenithData.FurnaceObjectName, "冶炼炉", "Furnace" };
@@ -77,6 +80,15 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
     private long _doneDeadline;
     private long _equipDeadline;
     private string _lastMenuSig = string.Empty;
+    private string _lastRowSig = string.Empty;
+    private string _lastNodeSig = string.Empty;
+    private long _rowSelectTick;
+    private int _rowSelectTarget = -1;
+    // 行选中后触发兑换的尝试进度：0 未试，1 已发回调，2 已补发双击，3 已试按钮/已放弃。
+    private int _exchangeAttemptRow = -1;
+    private int _exchangeAttemptStage;
+    private long _exchangeAttemptTick;
+    private static bool _callbackHookTried;
     private bool _landing;
     private bool _unequipped;
     private Vector3? _resolvedAnchor;
@@ -99,6 +111,13 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
         _doneDeadline = 0;
         _equipDeadline = 0;
         _lastMenuSig = string.Empty;
+        _lastRowSig = string.Empty;
+        _lastNodeSig = string.Empty;
+        _rowSelectTick = 0;
+        _rowSelectTarget = -1;
+        _exchangeAttemptRow = -1;
+        _exchangeAttemptStage = 0;
+        _exchangeAttemptTick = 0;
         _landing = false;
         _unequipped = false;
         _resolvedAnchor = null;
@@ -418,6 +437,7 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
             DialogueMenu.LogOpenMenus("Zenith trade (冶炼炉)");
             _lastMenuSig = sig;
             _menuSince = now;
+            _rowSelectTarget = -1;
         }
         if (_menuSince != 0 && now - _menuSince > MenuStuckMs)
         {
@@ -459,8 +479,9 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
 
         // The CN 冶炼炉 opens an item-exchange list ("ShopExchangeItem") -- one row per trade,
         // paid in items (the finished relic + Thavnairian Mist) rather than gil. It has no
-        // dedicated FFXIVClientStructs type, so its rows are driven as an AtkComponentList:
-        // pick the row whose label names the Zenith form, which pops the quantity dialog above.
+        // dedicated FFXIVClientStructs type and its rows live in an AtkComponentTreeList, so
+        // DriveShopExchangeItem drives either list kind through its own accessors: pick the row
+        // whose label names the Zenith form, which pops the quantity dialog above.
         if (DialogueMenu.IsOpen("ShopExchangeItem"))
             return DriveShopExchangeItem(now);
 
@@ -513,93 +534,156 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
     }
 
     // The CN 冶炼炉's item-exchange window is "ShopExchangeItem". Its rows live in an
-    // AtkComponentTreeList (ComponentType 12), and the per-row data is exposed on AgentShop:
-    // ItemReceive[i].ItemId is the item row i yields, in list order. So the row is identified by
-    // ITEM ID (never a guessed index or label), selected through the tree list, and the click is
-    // dispatched so the game opens its quantity/confirm dialog above -- which DriveTrade answers.
+    // AtkComponentTreeList (ComponentType 12); the per-row data is also on AgentShop, where
+    // ItemReceive[i].ItemId is the item row i yields, in list order. A row is therefore identified
+    // by POSITIVE identification (the label it displays, or the yielded item id when the rows are
+    // flat), selected through the component's own SelectItem (virtual, so the client's real
+    // implementation runs for whichever list type this window uses), and once both the list and
+    // the agent report that row as selected the exchange button is pressed -- which pops the
+    // quantity dialog above that DriveTrade answers.
+    //
+    // NEVER send a TreeList through AtkComponentList's plain-list accessors (GetItemLabel /
+    // ItemLabels): a tree list keeps its labels on AtkComponentTreeListItem::StringValues, so
+    // ItemLabels is null there and dereferencing it is a native AV that no managed catch can stop.
     private unsafe ExecutorStatus DriveShopExchangeItem(long now)
     {
         var addon = DialogueMenu.GetVisible("ShopExchangeItem");
         if (addon == null)
             return ExecutorStatus.InProgress;
 
-        var list = FindFurnaceList(addon);
-        if (list != null)
-            DumpFurnaceList(list, now);
+        EnsureCallbackHook();
 
-        // Match the row by the item it yields: AgentShop lists every row's receive item in order.
-        var agent = AgentShop.Instance();
-        var targetRow = -1;
-        if (agent != null && agent->ItemReceive != null)
+        if (!TryFindFurnaceList(addon, out var list, out var tree))
         {
-            for (var i = 0; i < agent->ItemReceiveCount; i++)
+            // The list component has not materialised yet.
+            DumpFurnaceNodes(addon, now);
+            return ExecutorStatus.InProgress;
+        }
+
+        var count = FurnaceRowCount(list, tree);
+        var targetRow = FindFurnaceTargetRow(list, tree, count);
+        var selectedRow = FurnaceSelectedRow(list, tree);
+
+        DumpFurnaceRows(list, tree, count, selectedRow, targetRow, now);
+
+        if (targetRow < 0 || targetRow >= count)
+        {
+            DumpFurnaceNodes(addon, now);
+            return ExecutorStatus.InProgress;
+        }
+
+        // 行选中：先调组件自己的 SelectItem（虚函数，客户端真实实现）；若 1.2s 内列表/Agent 仍不
+        // 报告该行为选中，再补发一次 ListItemClick（鼠标点行时游戏自己发的就是它），限频重试。
+        if (selectedRow != targetRow)
+        {
+            if (_rowSelectTarget != targetRow)
             {
-                var receiveId = agent->ItemReceive[i].ItemId;
-                if (receiveId != 0 && _targets.Any(bare => RelicWeaponStages.ZenithFormFor(bare) == receiveId))
+                _rowSelectTarget = targetRow;
+                _rowSelectTick = now;
+                if (SelectFurnaceRow(list, tree, targetRow))
                 {
-                    targetRow = i;
-                    break;
+                    DebugLog.Warn($"Zenith trade: selecting ShopExchangeItem row {targetRow} " +
+                                  $"('{FurnaceRowLabel(list, tree, targetRow)}'), game reports selected={selectedRow}.");
                 }
+                return ExecutorStatus.InProgress;
             }
+
+            if (now - _rowSelectTick >= RowSelectRetryMs)
+            {
+                _rowSelectTick = now;
+                DispatchFurnaceRowClick(list, tree, targetRow);
+                DebugLog.Warn($"Zenith trade: row {targetRow} still reads selected={selectedRow} after SelectItem; " +
+                              "dispatched ListItemClick on it.");
+            }
+            return ExecutorStatus.InProgress;
         }
 
-        if (list != null && targetRow >= 0 && targetRow < list->GetItemCount())
+        // 行已选中。国服的 ShopExchangeItem 窗里没有可点的"兑换"按钮——唯一的 Button 是职业筛选，
+        // 按下去只会把列表筛成当前职业。兑换靠回调触发，按回退顺序逐个试，每种等 2.5s 看确认框：
+        //   1) 与 ShopExchangeCurrency 同形：Callback.Fire(addon, true, 0, 行号, 1)
+        //   2) 双击行：ListItemDoubleClick
+        //   3) 组件 id 18 / 文案含"兑换"的按钮
+        if (_exchangeAttemptRow != targetRow)
         {
-            list->SelectItem(targetRow, true);
-            list->DispatchItemEvent(targetRow, AtkEventType.ListItemClick);
-            DebugLog.Info($"Zenith trade: selected ShopExchangeItem row {targetRow} by item id.");
+            _exchangeAttemptRow = targetRow;
+            _exchangeAttemptStage = 0;
+        }
+
+        if (_exchangeAttemptStage == 0)
+        {
+            _exchangeAttemptStage = 1;
+            _exchangeAttemptTick = now;
+            TryFireExchangeCallback(addon, targetRow);
             return ExecutorStatus.InProgress;
         }
 
-        // Fallbacks: a widget-level row/button walk (kept for clients whose list is not a tree
-        // list), then a diagnostics dump.
-        if (ClickFurnaceRow(addon, now))
+        if (_exchangeAttemptStage == 1 && now - _exchangeAttemptTick >= ExchangeAttemptWaitMs)
+        {
+            _exchangeAttemptStage = 2;
+            _exchangeAttemptTick = now;
+            DispatchFurnaceRowClick(list, tree, targetRow, AtkEventType.ListItemDoubleClick);
+            DebugLog.Warn($"Zenith trade: no dialog {ExchangeAttemptWaitMs}ms after the exchange callback; " +
+                          $"dispatched ListItemDoubleClick on row {targetRow}.");
             return ExecutorStatus.InProgress;
-        if (ClickExchangeButton(addon, now))
+        }
+
+        if (_exchangeAttemptStage == 2 && now - _exchangeAttemptTick >= ExchangeAttemptWaitMs)
+        {
+            _exchangeAttemptStage = 3;
+            _exchangeAttemptTick = now;
+            if (ClickExchangeButton(addon, now))
+                return ExecutorStatus.InProgress;
+            DumpFurnaceNodes(addon, now);
             return ExecutorStatus.InProgress;
-        DumpFurnaceNodes(addon, now);
+        }
+
+        if (_exchangeAttemptStage == 3 && now - _exchangeAttemptTick >= ExchangeAttemptWaitMs)
+        {
+            _exchangeAttemptStage = 4;
+            _exchangeAttemptTick = now;
+            DumpFurnaceNodes(addon, now);
+        }
+
         return ExecutorStatus.InProgress;
     }
 
-    private static unsafe AtkComponentList* FindFurnaceList(AtkUnitBase* addon)
+    // 诊断用：把游戏自己的 FireCallback 调用记进日志，便于对照手动兑换时游戏发了什么参数。
+    private static void EnsureCallbackHook()
     {
-        var uld = &addon->UldManager;
-        if (uld->NodeList == null)
-            return null;
-        for (var i = 0; i < uld->NodeListCount; i++)
-        {
-            var node = uld->NodeList[i];
-            if (node == null || (int)node->Type < 1000)
-                continue;
-            var component = ((AtkComponentNode*)node)->Component;
-            if (component == null)
-                continue;
-            var type = component->GetComponentType();
-            if (type == ComponentType.List || type == ComponentType.TreeList)
-                return (AtkComponentList*)component;
-        }
-        return null;
-    }
-
-    private unsafe void DumpFurnaceList(AtkComponentList* list, long now)
-    {
-        if (now - _lastRowDiag < DiagMs)
+        if (_callbackHookTried)
             return;
-        _lastRowDiag = now;
-        var count = list->GetItemCount();
-        var rows = new List<string>();
-        for (var i = 0; i < count && i < 24; i++)
-            rows.Add($"[{i}]='{list->GetItemLabel(i)}'");
-        DebugLog.Info($"Zenith trade (ShopExchangeItem rows={count}): {string.Join(", ", rows)}");
-        Plugin.ChatGui.PrintError($"[Relicable] ShopExchangeItem rows={count}: {string.Join(", ", rows)}");
+        _callbackHookTried = true;
+        try
+        {
+            ECommons.Automation.Callback.InstallHook();
+            DebugLog.Warn("Zenith trade: installed the FireCallback log hook.");
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Warn($"Zenith trade: could not install the FireCallback hook: {ex.Message}");
+        }
     }
 
-    // The list rows are AtkComponentListItemRenderer (a button subclass). Its own ButtonTextNode
-    // carries the row text on the CN client; match it against the Zenith form name, or fall back to
-    // the literal "天极" tag that every Zenith form carries. Clicking selects the row (AgentShop then
-    // reflects it in ItemReceive), which the caller turns into an exchange press.
-    private unsafe bool ClickFurnaceRow(AtkUnitBase* addon, long now)
+    // ShopExchangeCurrency 的回调形状是 (0, index, amount)；同一个商店 Agent 的 ShopExchangeItem
+    // 先按 (0, 选中行号, 1) 发出一发，看它弹不弹 ShopExchangeItemDialog。
+    private static unsafe void TryFireExchangeCallback(AtkUnitBase* addon, int row)
     {
+        try
+        {
+            ECommons.Automation.Callback.Fire(addon, true, 0, row, 1);
+            DebugLog.Warn($"Zenith trade: fired ShopExchangeItem callback (0, {row}, 1).");
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Warn($"Zenith trade: ShopExchangeItem callback failed: {ex.Message}");
+        }
+    }
+
+    private static unsafe bool TryFindFurnaceList(AtkUnitBase* addon, out AtkComponentList* list,
+        out AtkComponentTreeList* tree)
+    {
+        list = null;
+        tree = null;
         var uld = &addon->UldManager;
         if (uld->NodeList == null)
             return false;
@@ -609,29 +693,170 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
             if (node == null || (int)node->Type < 1000)
                 continue;
             var component = ((AtkComponentNode*)node)->Component;
-            if (component == null || component->GetComponentType() != ComponentType.ListItemRenderer)
+            if (component == null)
                 continue;
-            var row = (AtkComponentListItemRenderer*)component;
-            var rowButton = (AtkComponentButton*)row;
-            if (rowButton->AtkComponentBase.OwnerNode == null)
-                continue;
-            var label = rowButton->ButtonTextNode != null ? rowButton->ButtonTextNode->NodeText.ToString() : string.Empty;
-            if (string.IsNullOrEmpty(label))
-                continue;
-            var matches = _targets.Any(bare =>
+            switch (component->GetComponentType())
             {
-                var want = RelicWeaponStages.ZenithFormFor(bare);
-                var wantName = want == 0 ? string.Empty : GameState.ItemName(want);
-                return (wantName.Length > 0 && label.Contains(wantName, StringComparison.Ordinal))
-                       || label.Contains("天极", StringComparison.Ordinal);
-            });
-            if (!matches)
-                continue;
-            rowButton->ClickAddonButton(addon);
-            DebugLog.Info($"Zenith trade: clicked ShopExchangeItem row '{label}'.");
+                case ComponentType.TreeList:
+                    tree = (AtkComponentTreeList*)component;
+                    return true;
+                case ComponentType.List:
+                    list = (AtkComponentList*)component;
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static unsafe int FurnaceRowCount(AtkComponentList* list, AtkComponentTreeList* tree)
+    {
+        if (tree != null)
+        {
+            var items = tree->Items.Count;
+            if (items > 0)
+                return items;
+            return (int)tree->ItemCount;
+        }
+        return list != null ? list->GetItemCount() : 0;
+    }
+
+    private static unsafe int FurnaceSelectedRow(AtkComponentList* list, AtkComponentTreeList* tree)
+    {
+        var agent = AgentShop.Instance();
+        var fromAgent = agent == null ? -1 : agent->SelectedItemIndex;
+        var fromList = tree != null ? tree->SelectedItemIndex : (list != null ? list->SelectedItemIndex : -1);
+        return fromList >= 0 ? fromList : fromAgent;
+    }
+
+    private static unsafe bool IsTreeHeader(AtkComponentTreeList* tree, int index)
+    {
+        if (tree == null)
+            return false;
+        if (index < 0 || index >= tree->Items.Count)
+            return true;
+        var item = tree->Items[index].Value;
+        if (item == null || item->IsHidden)
+            return true;
+        return (item->Type & (TreeListItemType.SectionHeader | TreeListItemType.Group)) != 0;
+    }
+
+    private static unsafe string FurnaceRowLabel(AtkComponentList* list, AtkComponentTreeList* tree, int index)
+    {
+        if (tree != null)
+        {
+            if (index < 0 || index >= tree->Items.Count)
+                return string.Empty;
+            var item = tree->Items[index].Value;
+            if (item == null || item->StringValues.Count == 0)
+                return string.Empty;
+            return item->StringValues[0].ToString();
+        }
+        if (list != null)
+        {
+            if (index < 0 || index >= list->GetItemCount())
+                return string.Empty;
+            var renderer = list->GetItemRenderer(index);
+            if (renderer == null)
+                return string.Empty;
+            var button = (AtkComponentButton*)renderer;
+            return button->ButtonTextNode == null ? string.Empty : button->ButtonTextNode->NodeText.ToString();
+        }
+        return string.Empty;
+    }
+
+    private static unsafe bool SelectFurnaceRow(AtkComponentList* list, AtkComponentTreeList* tree, int index)
+    {
+        if (tree != null)
+        {
+            if (index < 0 || index >= tree->Items.Count)
+                return false;
+            tree->SelectItem(index, true);
+            return true;
+        }
+        if (list != null)
+        {
+            if (index < 0 || index >= list->GetItemCount())
+                return false;
+            list->SelectItem(index, true);
             return true;
         }
         return false;
+    }
+
+    // 鼠标点列表行时游戏发给列表的就是 ListItemClick；SelectItem 没让列表/Agent 更新选中时补发它。
+    private static unsafe void DispatchFurnaceRowClick(AtkComponentList* list, AtkComponentTreeList* tree, int index,
+        AtkEventType type = AtkEventType.ListItemClick)
+    {
+        var target = tree != null ? (AtkComponentList*)tree : list;
+        if (target == null)
+            return;
+        target->DispatchItemEvent(index, type);
+    }
+
+    // Positive identification only: the row whose displayed label names the Zenith form (or the
+    // bare relic it trades in), otherwise the AgentShop receive item id at the same index when
+    // the list is flat. A tree list with headers/hidden rows has no index correspondence, so the
+    // item-id fallback is skipped there rather than firing at a shifted row.
+    private unsafe int FindFurnaceTargetRow(AtkComponentList* list, AtkComponentTreeList* tree, int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            if (IsTreeHeader(tree, i))
+                continue;
+            var label = FurnaceRowLabel(list, tree, i);
+            if (label.Length != 0 && RowLabelMatchesTarget(label))
+                return i;
+        }
+
+        var agent = AgentShop.Instance();
+        if (agent == null || agent->ItemReceive == null || count != agent->ItemReceiveCount)
+            return -1;
+        for (var i = 0; i < count; i++)
+        {
+            if (IsTreeHeader(tree, i))
+                return -1;
+            var receiveId = agent->ItemReceive[i].ItemId;
+            if (receiveId != 0 && _targets.Any(bare => RelicWeaponStages.ZenithFormFor(bare) == receiveId))
+                return i;
+        }
+        return -1;
+    }
+
+    private bool RowLabelMatchesTarget(string label)
+    {
+        foreach (var bare in _targets)
+        {
+            var zen = RelicWeaponStages.ZenithFormFor(bare);
+            if (zen != 0)
+            {
+                var zenName = GameState.ItemName(zen);
+                if (zenName.Length > 0 && label.Contains(zenName, StringComparison.Ordinal))
+                    return true;
+            }
+            var bareName = GameState.ItemName(bare);
+            if (bareName.Length > 0 && label.Contains(bareName, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    private unsafe void DumpFurnaceRows(AtkComponentList* list, AtkComponentTreeList* tree, int count,
+        int selectedRow, int targetRow, long now)
+    {
+        if (now - _lastRowDiag < DiagMs)
+            return;
+        _lastRowDiag = now;
+        var rows = new List<string>();
+        for (var i = 0; i < count && i < 32; i++)
+            rows.Add($"[{i}]{(IsTreeHeader(tree, i) ? "(header)" : string.Empty)}='{FurnaceRowLabel(list, tree, i)}'");
+        DebugLog.Warn($"Zenith trade (ShopExchangeItem rows={count}, selected={selectedRow}, target={targetRow}): " +
+                      $"{string.Join(", ", rows)}");
+        var sig = $"{count}|{selectedRow}|{targetRow}|{string.Join("|", rows)}";
+        if (sig == _lastRowSig)
+            return;
+        _lastRowSig = sig;
+        Plugin.ChatGui.PrintError($"[Relicable] ShopExchangeItem rows={count}, selected={selectedRow}, target={targetRow}: " +
+                                  $"{string.Join(", ", rows)}");
     }
 
     // The exchange/confirm button of the CN item-exchange windows sits on component id 18 (the same
@@ -644,12 +869,14 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
         if (byId != null && byId->AtkComponentBase.OwnerNode != null && byId->IsEnabled && byId->AtkResNode->IsVisible())
         {
             byId->ClickAddonButton(addon);
+            DebugLog.Warn("Zenith trade: pressed ShopExchangeItem button by component id 18.");
             return true;
         }
 
         var uld = &addon->UldManager;
         if (uld->NodeList == null)
             return false;
+
         for (var i = 0; i < uld->NodeListCount; i++)
         {
             var node = uld->NodeList[i];
@@ -661,7 +888,7 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
             var button = (AtkComponentButton*)component;
             if (button->AtkComponentBase.OwnerNode == null || !button->IsEnabled)
                 continue;
-            var label = button->ButtonTextNode != null ? button->ButtonTextNode->NodeText.ToString() : string.Empty;
+            var label = ButtonLabel(button);
             if (string.IsNullOrEmpty(label))
                 continue;
             if (!label.Contains("兑换", StringComparison.Ordinal)
@@ -669,10 +896,35 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
                 && !label.Contains("Exchange", StringComparison.Ordinal))
                 continue;
             button->ClickAddonButton(addon);
-            DebugLog.Info($"Zenith trade: pressed ShopExchangeItem button '{label}'.");
+            DebugLog.Warn($"Zenith trade: pressed ShopExchangeItem button '{label}'.");
             return true;
         }
+
+        // 国服这个窗里唯一的 Button 是职业筛选，没有文字——按它只会把列表筛成当前职业，不能当兑换。
         return false;
+    }
+
+    // 按钮文字：优先 ButtonTextNode，其次遍历按钮节点的子文本节点。
+    private static unsafe string ButtonLabel(AtkComponentButton* button)
+    {
+        if (button->ButtonTextNode != null)
+        {
+            var text = button->ButtonTextNode->NodeText.ToString();
+            if (text.Length != 0)
+                return text;
+        }
+        var owner = button->AtkComponentBase.OwnerNode;
+        if (owner == null)
+            return string.Empty;
+        for (var child = owner->AtkResNode.ChildNode; child != null; child = child->NextSiblingNode)
+        {
+            if (child->Type != NodeType.Text)
+                continue;
+            var text = ((AtkTextNode*)child)->NodeText.ToString();
+            if (text.Length != 0)
+                return text;
+        }
+        return string.Empty;
     }
 
     // The shop window on the CN client is not a plain AtkComponentList (FFXIVClientStructs has no
@@ -711,11 +963,27 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
                     var rowText = rowButton->ButtonTextNode != null ? rowButton->ButtonTextNode->NodeText.ToString() : string.Empty;
                     extra = $" rowIdx={row->ListItemIndex} text='{rowText}'";
                 }
+                else if (comp != null && comp->GetComponentType() == ComponentType.Button)
+                {
+                    var button = (AtkComponentButton*)comp;
+                    var btnText = button->ButtonTextNode != null ? button->ButtonTextNode->NodeText.ToString() : string.Empty;
+                    var btnEnabled = button->AtkComponentBase.OwnerNode != null && button->IsEnabled;
+                    extra = $" text='{btnText}' enabled={btnEnabled}";
+                }
                 parts.Add($"{node->NodeId}:C{ct}(t{typeValue}){extra}");
             }
             else
             {
-                parts.Add($"{node->NodeId}:{typeValue}");
+                var parentId = node->ParentNode == null ? 0 : node->ParentNode->NodeId;
+                var text = string.Empty;
+                if (node->Type == NodeType.Text)
+                {
+                    var tn = ((AtkTextNode*)node)->NodeText.ToString();
+                    if (tn.Length > 40)
+                        tn = tn[..40];
+                    text = $" '{tn}'";
+                }
+                parts.Add($"{node->NodeId}:{typeValue}(p{parentId}){text}");
             }
         }
 
@@ -725,26 +993,34 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
         // populated entries so the layout (count / item ids / indices) can be read straight off
         // the log instead of guessing offsets.
         var vals = new List<string>();
-        for (var i = 0; i < addon->AtkValuesCount && i < 600; i++)
+        var high = new List<string>();
+        for (var i = 0; i < addon->AtkValuesCount; i++)
         {
             var v = &addon->AtkValues[i];
+            string? one = null;
             switch (v->Type)
             {
                 case AtkValueType.Int when v->Int != 0:
-                    vals.Add($"{i}=i{v->Int}");
+                    one = $"{i}=i{v->Int}";
                     break;
                 case AtkValueType.UInt when v->UInt != 0:
-                    vals.Add($"{i}=u{v->UInt}");
+                    one = $"{i}=u{v->UInt}";
                     break;
                 case AtkValueType.Bool when v->Bool:
-                    vals.Add($"{i}=b");
+                    one = $"{i}=b";
                     break;
                 case AtkValueType.Float when v->Float != 0:
-                    vals.Add($"{i}=f{v->Float}");
+                    one = $"{i}=f{v->Float}";
                     break;
             }
+            if (one == null)
+                continue;
+            vals.Add(one);
+            if (i >= 1000)
+                high.Add(one);
         }
-        DebugLog.Warn($"Zenith trade: ShopExchangeItem AtkValues({addon->AtkValuesCount}): {string.Join(" ", vals)}");
+        DebugLog.Warn($"Zenith trade: ShopExchangeItem AtkValues({addon->AtkValuesCount}, nonZero={vals.Count}, " +
+                      $"high>=1000): {string.Join(" ", high)}");
 
         var agent = AgentShop.Instance();
         var receiveIds = new List<string>();
@@ -763,6 +1039,13 @@ public sealed class ZenithTradeExecutor : ITaskExecutor
             : $"AgentShop: selected={agent->SelectedItemIndex} receiveCount={agent->ItemReceiveCount} " +
               $"costCount={agent->ItemCostCount} receive=[{string.Join(", ", receiveIds)}] cost=[{string.Join(", ", costIds)}]";
         DebugLog.Warn($"Zenith trade: {agentInfo}");
+
+        // One copy per distinct window state: this runs every DiagMs while a menu is stuck, and
+        // re-printing the same node tree to chat would bury the rest of the conversation.
+        var sig = string.Join("|", parts) + "|" + agentInfo;
+        if (sig == _lastNodeSig)
+            return;
+        _lastNodeSig = sig;
 
         // Also surface a compact copy in chat, and write the full dump beside the plugin config so
         // the exact widget tree can be read back without opening dalamud.log.

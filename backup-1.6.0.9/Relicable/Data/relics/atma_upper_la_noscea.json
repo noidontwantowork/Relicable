@@ -1,0 +1,15 @@
+{
+  // Atma stage: farm level-50 FATEs in Upper La Noscea (Zenith weapon equipped) until the zone's
+  // atma drops. One objective per zone (12 total); each completes when its own atma is held,
+  // so together they read complete exactly when the Jalzahn enhancement is possible.
+  // Item id / zone verified against Item.csv; aetheryte 15 = Camp Bronze Lake (Aetheryte.csv).
+  "stage": "Atma",
+  "book": 0,
+  "id": "atma-upper-la-noscea",
+  "displayName": "宝瓶之魂晶（拉诺西亚高地的临危受命）",
+  "steps": [
+    { "type": "AetheryteTeleport", "aetheryteId": 15 },
+    { "type": "ParticipateFate", "fateId": 0, "count": 1 }
+  ],
+  "completion": { "kind": "ItemCount", "itemId": 7853, "threshold": 1 }
+}

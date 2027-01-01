@@ -163,6 +163,7 @@ public sealed class ParticipateFateExecutor : ITaskExecutor
         // Rotation clock: this step begins AFTER any teleport to the FATE's zone, so
         // the elapsed time here is the in-zone wait for the FATE to spawn.
         _startTick = System.Environment.TickCount64;
+        ctx.FateWaitElapsedMs = 0;
         ctx.Rotation.ResyncNextDispatch();
         ctx.BossModReborn.Resync();
         // Let RSR drive the rotation and pick FATE enemies (it auto-detects the
@@ -254,6 +255,7 @@ public sealed class ParticipateFateExecutor : ITaskExecutor
             if (Combat.CombatAssist.DefendSelf(ctx, ref _defendArmedId))
             {
                 _startTick = System.Environment.TickCount64;
+                ctx.FateWaitElapsedMs = 0;
                 return ExecutorStatus.InProgress;
             }
             ctx.Rotation.Disable();
@@ -265,6 +267,7 @@ public sealed class ParticipateFateExecutor : ITaskExecutor
             // first-pass window.
             if (!ctx.Navmesh.IsReady())
             {
+                ctx.FateWaitElapsedMs = 0;
                 WaitLog("zone navmesh still loading; waiting before travelling to the FATE");
                 return ExecutorStatus.InProgress;
             }
@@ -277,10 +280,12 @@ public sealed class ParticipateFateExecutor : ITaskExecutor
             // active FATE in zone" mode, where there is nothing to rotate to (only THIS zone drops
             // this zone's atma), so it never rotates. A window of 0 or less disables rotation (wait
             // indefinitely).
+            var waitedMs = System.Environment.TickCount64 - _startTick;
+            ctx.FateWaitElapsedMs = step.FateId != 0 ? System.Math.Max(0, waitedMs) : 0;
             var rotateSeconds = ctx.FateWaitSeconds > 0 ? ctx.FateWaitSeconds : ctx.Config.FateRotateSeconds;
-            if (step.FateId != 0 && rotateSeconds > 0
-                && System.Environment.TickCount64 - _startTick >= rotateSeconds * 1000L)
+            if (step.FateId != 0 && rotateSeconds > 0 && waitedMs >= rotateSeconds * 1000L)
             {
+                ctx.FateWaitElapsedMs = 0;
                 ctx.Navmesh.Stop();
                 Combat.Mount.AllowMountInsideFateOnce();
                 DebugLog.Info($"FATE {step.FateId} not active after {rotateSeconds}s; rotating to the next objective");
@@ -380,6 +385,7 @@ public sealed class ParticipateFateExecutor : ITaskExecutor
             return ExecutorStatus.InProgress;
         }
 
+        ctx.FateWaitElapsedMs = 0;
         WaitLog($"FATE active ({fate.FateId}); progress {fate.Progress}");
         var me = Plugin.ObjectTable.LocalPlayer?.Position ?? Vector3.Zero;
         var radius = fate.Radius > 1f ? fate.Radius : 20f;
@@ -403,6 +409,7 @@ public sealed class ParticipateFateExecutor : ITaskExecutor
                 _engageLoggedId = 0; // re-arm the once-per-engage log for the TARGET FATE (RSR-owns path uses 1 as its sentinel)
                 _flaggedFor = null;
                 _startTick = System.Environment.TickCount64;
+                ctx.FateWaitElapsedMs = 0;
                 DebugLog.Info($"FATE prereq {fate.FateId} finished; now waiting for the target {step.FateId}");
                 return ExecutorStatus.InProgress;
             }
@@ -1126,6 +1133,7 @@ public sealed class ParticipateFateExecutor : ITaskExecutor
         // Wait for the zone navmesh before travelling (same guard as the stage-and-wait path).
         if (!ctx.Navmesh.IsReady())
         {
+            ctx.FateWaitElapsedMs = 0;
             WaitLog("zone navmesh still loading; waiting before travelling to the FATE-spawn NPC");
             return ExecutorStatus.InProgress;
         }
@@ -1148,9 +1156,12 @@ public sealed class ParticipateFateExecutor : ITaskExecutor
         // cooldown does not hang the run (mirrors the stage-and-wait rotate at the top of Update).
         if (npc == null)
         {
+            var waitedMs = System.Environment.TickCount64 - _startTick;
+            ctx.FateWaitElapsedMs = System.Math.Max(0, waitedMs);
             var rotateSeconds = ctx.FateWaitSeconds > 0 ? ctx.FateWaitSeconds : ctx.Config.FateRotateSeconds;
-            if (rotateSeconds > 0 && System.Environment.TickCount64 - _startTick >= rotateSeconds * 1000L)
+            if (rotateSeconds > 0 && waitedMs >= rotateSeconds * 1000L)
             {
+                ctx.FateWaitElapsedMs = 0;
                 ctx.Navmesh.Stop();
                 Combat.Mount.AllowMountInsideFateOnce();
                 DebugLog.Info($"FATE-spawn NPC '{npcName}' not present after {rotateSeconds}s; rotating to the next objective");

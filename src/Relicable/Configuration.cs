@@ -1,4 +1,4 @@
-﻿using Dalamud.Configuration;
+using Dalamud.Configuration;
 using Newtonsoft.Json;
 using Relicable.Model;
 
@@ -209,10 +209,25 @@ public sealed class Configuration : IPluginConfiguration
     //   2. A book FATE up in a zone where we also have enemy (monster) work, so one teleport
     //      covers both.
     //
-    // Both only fire when the FATE has more than ~3 minutes left, so there is time to reach and
-    // clear it. On by default; turn off for the strict enemies-then-leves-then-dungeons-then-FATEs
-    // order regardless of what is live.
+    // Both only fire when the FATE has more than PreferCoLocatedFateMinMinutes left, so there is
+    // time to reach and clear it. On by default; turn off for the strict
+    // enemies-then-leves-then-dungeons-then-FATEs order regardless of what is live.
     public bool PreferCoLocatedFates { get; set; } = true;
+
+    // Minimum remaining time (minutes, clamped 0..15) a co-located book FATE must have left to be
+    // taken. 0 = no limit (take any running, incomplete FATE). Default 2 minutes.
+    public int PreferCoLocatedFateMinMinutes { get; set; } = 2;
+
+    // ---- Animus book FATE world hop (Lifestream) ----
+    // When the active book has ONLY FATE slots left, none of them is up on the current world and
+    // every remaining FATE has been checked once there, wait WorldHopWaitMinutes and then hop to
+    // another public world of the same data center via Lifestream, cycling through them without
+    // repeats until a FATE is found. Off by default; requires Lifestream with world-hop IPC.
+    public bool AutoWorldHopForBookFates { get; set; }
+
+    // Minutes to wait in-zone for a book FATE to spawn while world-hop scanning is active; 0 means
+    // "check for 15 seconds then hop" (the short confirm window).
+    public int WorldHopWaitMinutes { get; set; } = 2;
 
     // How book work is chosen. Auto = every kind, in the authored order. Manual = only the kinds
     // ticked in BookWorkKinds (main window > Book work), which is also where a specific slot can

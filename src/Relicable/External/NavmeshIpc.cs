@@ -20,6 +20,13 @@ namespace Relicable.External;
 // Readiness: every gate is guarded by ICallGateSubscriber.HasFunction (Funcs) or
 // HasAction (the void Path.Stop), so a
 // missing or unloaded vnavmesh never throws; calls become no-ops/fallbacks.
+//
+// Navex native path: NavexBridge answers the vnavmesh gates by calling Navex's pure
+// FlightPlanner directly, which has no takeoff/landing transitions and no ground
+// fallback, so a valid ground destination fails with "Flight Failed ... steps=0,
+// rejected". When Navex itself is loaded, drive Navex's MoveExecutor instead:
+// Move.To with Hybrid mode runs Navex's HybridPlanner (the same path as a manual
+// Navex flight) and handles takeoff/landing/ground fallback on its own.
 public sealed class NavmeshIpc
 {
     private readonly ICallGateSubscriber<bool> _isReady;
@@ -36,9 +43,38 @@ public sealed class NavmeshIpc
     private readonly ICallGateSubscriber<float> _buildProgress;
     private readonly ICallGateSubscriber<bool> _reload;
 
+    // Navex native gates ("Navex." prefix, PluginIPC.cs). Values match
+    // Navex.Core.Navigation.Enums.NavigationMode and Navex.Runtime.NavigationPlanState.
+    private const int NavexModeHybrid = 0;
+    private const int NavexModeGround = 1;
+    private const int NavexStatePlanning = 1;
+    private const int NavexStateReady = 2;
+    private const int NavexStateMoving = 3;
+    private const int NavexStatePaused = 4;
+    private const int NavexStateArrived = 5;
+    private const int NavexStatePlanFailed = 8;
+
+    // Consecutive failed plan requests for the same destination before we give up on
+    // that coordinate and head for the map flag Relicable placed instead.
+    private const int PlanFailureThreshold = 5;
+    // A non-Navex pathfind that neither reports in-progress nor starts moving after
+    // this long counts as failed (the vnavmesh gate exposes no failure status).
+    private const long PlanFailureGraceMs = 1500;
+    // The existing map flag is treated as "ours" only when it sits this close
+    // (horizontal) to the destination that failed; otherwise we place it first.
+    private const float FlagFallbackSlack = 50f;
+
+    private readonly ICallGateSubscriber<Vector3, int, float, ulong> _navexMoveTo;
+    private readonly ICallGateSubscriber<object> _navexStop;
+    private readonly ICallGateSubscriber<ulong> _navexCurrentPlanId;
+    private readonly ICallGateSubscriber<ulong, (int State, int PathStatus, int CurrentStep, int TotalSteps, int CurrentAction, Vector3? Destination, List<Vector3> Waypoints)> _navexPlanInfo;
+    private readonly ICallGateSubscriber<Vector3?> _navexResolveFlag;
+
     private readonly Cached<bool> _isReadyCache;
     private readonly Cached<bool> _pathfindCache;
     private readonly Cached<bool> _runningCache;
+    private readonly Cached<bool> _navexPlanningCache;
+    private readonly Cached<bool> _navexMovingCache;
 
     // Edge-trigger keyed on the last move request. We re-issue only on change.
     private (Vector3 dest, bool fly, float range)? _lastMove;
@@ -46,6 +82,19 @@ public sealed class NavmeshIpc
     // often (ms) so a stopped-short move still recovers without per-tick re-path stutter.
     private const long RetryMs = 1000;
     private long _lastIssueTicks;
+
+    // Pathfailure tracking for the current destination (see TryResolveFlagFallback).
+    private Vector3? _planTrackDest;
+    private int _planFailCount;
+    private Vector3? _flagFallbackFor;
+    private Vector3? _flagFallbackPoint;
+    private Vector3? _pendingCallerDest;
+    private Vector3? _pendingTarget;
+    private float _pendingRange;
+    private ulong _pendingPlanId;
+    private long _pendingIssueTicks;
+    private bool _pendingCounted;
+    private long _lastFlagResolveTicks;
 
     public NavmeshIpc(IDalamudPluginInterface pi)
     {
@@ -63,14 +112,59 @@ public sealed class NavmeshIpc
         _buildProgress = pi.GetIpcSubscriber<float>("vnavmesh.Nav.BuildProgress");
         _reload = pi.GetIpcSubscriber<bool>("vnavmesh.Nav.Reload");
 
+        _navexMoveTo = pi.GetIpcSubscriber<Vector3, int, float, ulong>("Navex.Move.To");
+        _navexStop = pi.GetIpcSubscriber<object>("Navex.Move.Stop");
+        _navexCurrentPlanId = pi.GetIpcSubscriber<ulong>("Navex.Move.CurrentPlanID");
+        _navexPlanInfo = pi.GetIpcSubscriber<ulong, (int State, int PathStatus, int CurrentStep, int TotalSteps, int CurrentAction, Vector3? Destination, List<Vector3> Waypoints)>("Navex.Plan.GetInfo");
+        _navexResolveFlag = pi.GetIpcSubscriber<Vector3?>("Navex.Query.ResolveFlag");
+
         _isReadyCache = new Cached<bool>(() => Safe(_isReady, false), 100);
-        _pathfindCache = new Cached<bool>(() => Safe(_pathfindInProgress, false), 15);
-        _runningCache = new Cached<bool>(() => Safe(_isRunning, false), 15);
+        _navexPlanningCache = new Cached<bool>(NavexIsPlanning, 15);
+        _navexMovingCache = new Cached<bool>(NavexIsMoving, 15);
+        _pathfindCache = new Cached<bool>(() => Safe(_pathfindInProgress, false) || _navexPlanningCache.Value, 15);
+        _runningCache = new Cached<bool>(() => Safe(_isRunning, false) || _navexMovingCache.Value, 15);
     }
 
     // True when the core gates are registered (vnavmesh loaded). Cheap; used by
     // the controller to decide whether navigation is available before starting.
     public bool Available => _moveCloseTo.HasFunction && _isReady.HasFunction;
+
+    // True when Navex itself is loaded and exposes the MoveExecutor gates. NavexBridge
+    // (the vnavmesh-compatible front) is useless without Navex, so this is also the
+    // signal that the vnavmesh gates we speak to are backed by Navex.
+    private bool NavexMoveAvailable =>
+        _navexMoveTo.HasFunction && _navexStop.HasAction && _navexCurrentPlanId.HasFunction;
+
+    // Public signal for the dependency page: Navex itself (not just the vnavmesh-compatible
+    // bridge) is loaded and exposes its MoveExecutor IPC.
+    public bool NavexAvailable => NavexMoveAvailable;
+
+    private int NavexPlanState(out ulong planId)
+    {
+        planId = 0;
+        if (!_navexCurrentPlanId.HasFunction)
+            return 0;
+        try
+        {
+            planId = _navexCurrentPlanId.InvokeFunc();
+            if (planId == 0)
+                return 0;
+            if (!_navexPlanInfo.HasFunction)
+                return NavexStateMoving;
+            return _navexPlanInfo.InvokeFunc(planId).State;
+        }
+        catch
+        {
+            return planId != 0 ? NavexStateMoving : 0;
+        }
+    }
+
+    private bool NavexIsPlanning() => NavexMoveAvailable && NavexPlanState(out _) == NavexStatePlanning;
+
+    // Ready is the transient state between planning and the first execution frame; count it
+    // as moving so callers that wait for "not moving" never race the transition.
+    private bool NavexIsMoving() =>
+        NavexMoveAvailable && NavexPlanState(out _) is NavexStateReady or NavexStateMoving or NavexStatePaused;
 
     public bool IsReady() => _isReadyCache.Value;
     public bool PathfindInProgress() => _pathfindCache.Value;
@@ -112,6 +206,123 @@ public sealed class NavmeshIpc
     // "Pathfinding task is in progress". 2y is well inside the executors' stop range.
     private const float RepathThreshold = 2f;
 
+    private static bool SameTrack(Vector3 a, Vector3 b) =>
+        Vector3.DistanceSquared(a, b) <= RepathThreshold * RepathThreshold;
+
+    // Tracks the destination being planned for. A different destination (beyond the repath
+    // deadband) is a fresh attempt: reset the failure streak and any flag fallback.
+    private void TrackDestination(Vector3 dest)
+    {
+        if (_planTrackDest is { } tracked && SameTrack(tracked, dest))
+            return;
+        _planTrackDest = dest;
+        _planFailCount = 0;
+        _flagFallbackFor = null;
+        _flagFallbackPoint = null;
+    }
+
+    // Classifies the outcome of the plan request we last issued to this destination.
+    // Navex reports failure through Plan.GetInfo (State == PlanFailed) and success through
+    // Ready/Moving/Paused/Arrived. The plain vnavmesh gate has no status IPC, so a request
+    // that neither reports in-progress nor starts moving after a grace period, with the
+    // player still not at the target, is counted as a failed pathfind as well.
+    private void PollPendingPlan(Vector3 dest)
+    {
+        if (_pendingCallerDest is not { } caller || !SameTrack(caller, dest) || _pendingCounted)
+            return;
+        if (_pendingPlanId != 0)
+        {
+            if (!_navexPlanInfo.HasFunction)
+                return;
+            int state;
+            try { state = _navexPlanInfo.InvokeFunc(_pendingPlanId).State; }
+            catch { return; }
+            if (state == NavexStatePlanFailed)
+            {
+                _pendingCounted = true;
+                RecordPlanFailure(dest);
+            }
+            else if (state is NavexStateReady or NavexStateMoving or NavexStatePaused or NavexStateArrived)
+            {
+                _pendingCounted = true;
+                _planFailCount = 0;
+            }
+            return;
+        }
+        if (Environment.TickCount64 - _pendingIssueTicks < PlanFailureGraceMs)
+            return;
+        if (PathfindInProgress() || IsRunning())
+            return;
+        if (Plugin.ObjectTable.LocalPlayer?.Position is { } pos
+            && _pendingTarget is { } target
+            && Vector3.Distance(pos, target) <= _pendingRange + 2f)
+            return; // already there: arrival, not a failure
+        _pendingCounted = true;
+        RecordPlanFailure(dest);
+    }
+
+    private void RecordPlanFailure(Vector3 dest)
+    {
+        _planFailCount++;
+        Diagnostics.DebugLog.Verbose($"pathfind failed ({_planFailCount}/{PlanFailureThreshold}) for {dest:0.0}");
+        if (_planFailCount < PlanFailureThreshold)
+            return;
+        if (_flagFallbackFor is { } forDest && SameTrack(forDest, dest))
+            return;
+        if (Environment.TickCount64 - _lastFlagResolveTicks < RetryMs)
+            return;
+        _lastFlagResolveTicks = Environment.TickCount64;
+        if (ResolveFlagPoint(dest) is not { } flagPoint)
+            return;
+        _flagFallbackFor = dest;
+        _flagFallbackPoint = flagPoint;
+        Diagnostics.DebugLog.Info(
+            $"pathfind failed {_planFailCount} times for {dest:0.0}; heading to the map flag instead ({flagPoint:0.0})");
+    }
+
+    // The failed coordinate is commonly a map-spawn height probe that resolves to a point the
+    // planner cannot connect. The map flag Relicable already placed has only XZ, which both
+    // Navex (ResolveFlag / TryResolveFlagPoint) and vnavmesh (FlagToPoint) resolve to a reachable
+    // point. If the current flag is not near the failed destination, place it there first.
+    private Vector3? ResolveFlagPoint(Vector3 failedDest)
+    {
+        if (!MapFlagMatchesDestination(failedDest))
+            Steps.MapFlag.Set(failedDest);
+        if (NavexMoveAvailable && _navexResolveFlag.HasFunction)
+        {
+            try
+            {
+                if (_navexResolveFlag.InvokeFunc() is { } p)
+                    return p;
+            }
+            catch { /* fall back to the vnavmesh flag query */ }
+        }
+        return FlagToPoint();
+    }
+
+    private static bool MapFlagMatchesDestination(Vector3 dest)
+    {
+        if (!Steps.MapFlag.TryGetFlag(out var territory, out _, out var flagWorld))
+            return false;
+        if (territory != (uint)Plugin.ClientState.TerritoryType)
+            return false;
+        var dx = flagWorld.X - dest.X;
+        var dz = flagWorld.Z - dest.Z;
+        return dx * dx + dz * dz <= FlagFallbackSlack * FlagFallbackSlack;
+    }
+
+    private void ResetPlanTracking()
+    {
+        _planTrackDest = null;
+        _planFailCount = 0;
+        _flagFallbackFor = null;
+        _flagFallbackPoint = null;
+        _pendingCallerDest = null;
+        _pendingTarget = null;
+        _pendingPlanId = 0;
+        _pendingCounted = true;
+    }
+
     public void MoveCloseTo(Vector3 dest, bool fly, float range)
     {
         // Mount Roulette was just issued: stand still until the mount exists instead of
@@ -119,24 +330,39 @@ public sealed class NavmeshIpc
         if (Steps.Combat.Mount.IsSummoning)
             return;
 
+        var useNavex = NavexMoveAvailable;
+
+        TrackDestination(dest);
+        PollPendingPlan(dest);
+
         // A pathfind is still being computed. Issuing another now is what produces
         // vnav's "Pathfinding task is in progress" error, so wait for it to finish
-        // before sending a new request.
-        if (PathfindInProgress())
+        // before sending a new request. With Navex driving the move, only a pending
+        // bridge/vnavmesh pathfind blocks us: Navex Move.To cleanly replaces its own
+        // pending plan, so a changed destination can be re-issued immediately.
+        if (useNavex ? Safe(_pathfindInProgress, false) : PathfindInProgress())
             return;
 
-        var req = (dest, fly, range);
+        // After repeated plan failures the coordinate itself is considered unreachable;
+        // head for the map flag instead until the requested destination changes.
+        var target = _flagFallbackFor is { } fallbackFor
+            && _flagFallbackPoint is { } flagPoint
+            && SameTrack(fallbackFor, dest)
+                ? flagPoint
+                : dest;
+
+        var req = (dest: target, fly, range);
         // Re-issue only when the request meaningfully changed (destination moved past
         // the deadband, or flight/range changed) or movement has stopped short. While
         // still running toward an effectively-unchanged destination, leave it be.
         var changed = _lastMove is not { } l
-            || Vector3.DistanceSquared(l.dest, dest) > RepathThreshold * RepathThreshold
+            || Vector3.DistanceSquared(l.dest, target) > RepathThreshold * RepathThreshold
             || l.fly != fly
             || Math.Abs(l.range - range) > 0.5f;
         if (!changed)
         {
             // Already following this destination: leave it be.
-            if (IsRunning())
+            if (IsRunning() || _navexPlanningCache.Value)
                 return;
             // Stopped with an unchanged destination (arrived within range, or vnav gave
             // up short). Re-issuing every tick re-paths a hair repeatedly and is what
@@ -146,28 +372,91 @@ public sealed class NavmeshIpc
                 return;
         }
 
-        if (!_moveCloseTo.HasFunction)
+        var issued = false;
+        var planId = 0UL;
+        if (useNavex)
+            issued = TryIssueNavex(target, fly, range, out planId);
+        if (!issued)
+        {
+            if (!_moveCloseTo.HasFunction)
+                return;
+            try
+            {
+                _moveCloseTo.InvokeFunc(target, fly, range);
+                issued = true;
+                planId = 0;
+            }
+            catch { /* unavailable; retry next tick */ }
+        }
+        if (!issued)
             return;
+
+        _lastMove = req;
+        _lastIssueTicks = Environment.TickCount64;
+        _pendingCallerDest = dest;
+        _pendingTarget = target;
+        _pendingRange = range;
+        _pendingPlanId = planId;
+        _pendingIssueTicks = _lastIssueTicks;
+        _pendingCounted = false;
+        InvalidateStatus();
+        Diagnostics.DebugLog.Verbose($"vnav -> MoveCloseTo {target:0.0} fly={fly} range={range:0.0}");
+        TraceMove(useNavex ? "Navex.Move.To" : "MoveCloseTo", target, fly,
+            $"range={range:0.0} changed={changed}{(target != dest ? " flag-fallback" : string.Empty)}");
+    }
+
+    // Ask Navex's own MoveExecutor to plan and execute: Hybrid (takeoff/landing transitions
+    // plus ground fallback, the same path as a manual Navex flight) when flight is wanted,
+    // Ground otherwise. Move.To returns 0 when the request is rejected (e.g. flight not
+    // allowed here); when a flight request is rejected, retry on the ground before letting
+    // the caller fall back to the vnavmesh gate.
+    private bool TryIssueNavex(Vector3 dest, bool fly, float range, out ulong planId)
+    {
+        planId = 0;
+        if (!NavexMoveAvailable)
+            return false;
         try
         {
-            _moveCloseTo.InvokeFunc(dest, fly, range);
-            _lastMove = req;
-            _lastIssueTicks = Environment.TickCount64;
-            _pathfindCache.Invalidate();
-            _runningCache.Invalidate();
-            Diagnostics.DebugLog.Verbose($"vnav -> MoveCloseTo {dest:0.0} fly={fly} range={range:0.0}");
-            TraceMove("MoveCloseTo", dest, fly, $"range={range:0.0} changed={changed}");
+            planId = _navexMoveTo.InvokeFunc(dest, fly ? NavexModeHybrid : NavexModeGround, range);
+            if (planId == 0 && fly)
+                planId = _navexMoveTo.InvokeFunc(dest, NavexModeGround, range);
+            return planId != 0;
         }
-        catch { /* unavailable; retry next tick */ }
+        catch
+        {
+            planId = 0;
+            return false;
+        }
+    }
+
+    private void InvalidateStatus()
+    {
+        _pathfindCache.Invalidate();
+        _runningCache.Invalidate();
+        _navexPlanningCache.Invalidate();
+        _navexMovingCache.Invalidate();
     }
 
     public void MoveTo(Vector3 dest, bool fly)
     {
+        // A direct move supersedes the close-to tracking state; stale pending plan info from
+        // a previous MoveCloseTo must not be attributed to the new request.
+        ResetPlanTracking();
+        if (NavexMoveAvailable && TryIssueNavex(dest, fly, 0f, out var planId) && planId != 0)
+        {
+            _lastMove = (dest, fly, 0f);
+            _lastIssueTicks = Environment.TickCount64;
+            InvalidateStatus();
+            TraceMove("Navex.Move.To", dest, fly, "no-range");
+            return;
+        }
         if (!_moveTo.HasFunction)
             return;
         try
         {
             _moveTo.InvokeFunc(dest, fly);
+            _lastMove = (dest, fly, 0f);
+            _lastIssueTicks = Environment.TickCount64;
             TraceMove("MoveTo", dest, fly, "no-range");
         }
         catch { /* unavailable */ }
@@ -287,17 +576,31 @@ public sealed class NavmeshIpc
     {
         var hadActive = _lastMove != null || IsRunning() || PathfindInProgress();
         _lastMove = null;
-        if (!_stop.HasAction)
-            return;
-        try
+        ResetPlanTracking();
+        var stopped = false;
+        // Both fronts must be stopped: Navex MoveExecutor owns the plans started through
+        // Navex.Move.To, while the vnavmesh gate stops any NavexBridge/bridge-executed path.
+        if (_navexStop.HasAction)
         {
-            _stop.InvokeAction();
-            if (hadActive)
-                TraceMove("Stop", null, false, "stop");
+            try
+            {
+                _navexStop.InvokeAction();
+                stopped = true;
+            }
+            catch { /* unavailable */ }
         }
-        catch { /* unavailable */ }
-        _runningCache.Invalidate();
-        _pathfindCache.Invalidate();
+        if (_stop.HasAction)
+        {
+            try
+            {
+                _stop.InvokeAction();
+                stopped = true;
+            }
+            catch { /* unavailable */ }
+        }
+        if (hadActive && stopped)
+            TraceMove("Stop", null, false, "stop");
+        InvalidateStatus();
     }
 
     // Debug-only movement decision trace. Records the request exactly as it was handed to vnav;

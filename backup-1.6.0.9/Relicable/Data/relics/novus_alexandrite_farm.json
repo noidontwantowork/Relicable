@@ -1,0 +1,10 @@
+{
+  "stage": "Novus",
+  "book": 0,
+  "id": "novus-alexandrite-farm",
+  "displayName": "用神秘地图刷取星光变石（直到目标数量）",
+  "steps": [
+    { "type": "RunTreasureMaps", "count": 75 }
+  ],
+  "completion": { "kind": "AlexandriteCount" }
+}

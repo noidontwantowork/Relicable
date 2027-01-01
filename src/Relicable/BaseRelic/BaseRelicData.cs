@@ -61,11 +61,29 @@ public static class BaseRelicData
     public static readonly System.Numerics.Vector3 RowenaPosition = new(25.59f, 29.0f, -825.38f);
 
     // The per-job relic quest title, e.g. "复苏的上古武器（无锋剑柯塔纳）". Empty for None.
+    // CN Quest sheet uses full-width Chinese parentheses `（` `）`.
     public static string RelicQuestNameFor(RelicJob job)
     {
         var data = For(job);
-        return data == null ? string.Empty : $"{RelicQuestName}({data.RelicWeaponName})";
+        return data == null ? string.Empty : $"{RelicQuestName}（{data.RelicWeaponName}）";
     }
+
+    // Verified static Quest-sheet row ids for each job's "复苏的上古武器" quest (fallback when
+    // sheet name lookup is not yet ready or punctuation varies).
+    public static uint QuestIdFor(RelicJob job) => job switch
+    {
+        RelicJob.Warrior   => 66655u,
+        RelicJob.Paladin   => 66656u,
+        RelicJob.Monk      => 66657u,
+        RelicJob.Dragoon   => 66658u,
+        RelicJob.BlackMage => 66659u,
+        RelicJob.WhiteMage => 66660u,
+        RelicJob.Bard      => 66661u,
+        RelicJob.Summoner  => 66662u,
+        RelicJob.Scholar   => 66663u,
+        RelicJob.Ninja     => 67115u,
+        _ => 0u,
+    };
 
     // Every job's relic quest title, for the catalog to resolve up front.
     public static IEnumerable<string> AllRelicQuestNames()

@@ -50,4 +50,8 @@ public sealed class ExecutionContext
     // unspawned one fast, move to the next in order), then Config.FateRotateSeconds on later passes.
     // 0 = use Config.FateRotateSeconds (the Atma "any FATE in zone" mode, which never rotates).
     public int FateWaitSeconds { get; set; }
+
+    // Elapsed milliseconds in the current FATE stage-and-wait window, maintained by
+    // ParticipateFateExecutor so the main window can show the remaining wait before a world hop.
+    public long FateWaitElapsedMs { get; set; }
 }

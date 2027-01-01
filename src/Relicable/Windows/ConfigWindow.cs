@@ -790,6 +790,38 @@ public sealed class ConfigWindow : Window
             "同时还有敌人工作，也优先接取那里的 FATE，让一次传送兼顾两者。" +
             "仅当 FATE 剩余时间足够抵达并完成时才会触发。\n\n" +
             "关闭后，将严格按敌人、理符、副本、FATE 的顺序执行，不考虑当前刷新情况。");
+        if (_config.PreferCoLocatedFates)
+        {
+            var coMin = Math.Clamp(_config.PreferCoLocatedFateMinMinutes, 0, 15);
+            var coFmt = coMin <= 0 ? "不限剩余时间（刷新即打）" : "剩余 > %d 分钟";
+            if (ImGui.SliderInt("同区优先 FATE 剩余门槛##coFateMin", ref coMin, 0, 15, coFmt))
+            {
+                _config.PreferCoLocatedFateMinMinutes = coMin;
+                _dirty = true;
+            }
+            Ui.Tooltip("优先切去打书籍 FATE 所需的剩余时间门槛（0–15 分钟）。\n" +
+                "0 表示不限制剩余时间，只要刷新且未满 100% 就会去打。默认 2 分钟。");
+        }
+
+        Checkbox("仅剩 FATE 时自动跨服巡查（Lifestream）",
+            _config.AutoWorldHopForBookFates, v => _config.AutoWorldHopForBookFates = v);
+        Ui.Tooltip("当前黄道文书只剩下 FATE 未完成且本服未刷新时，等待设定时长后自动通过 " +
+            "Lifestream 按不重复顺序巡查同大区全部服务器，抵达新服后自动传送目标地图检查。" +
+            "取消勾选则只在本服等待轮换。");
+        if (_config.AutoWorldHopForBookFates && !Plugin.Lifestream.CanWorldHop)
+            Ui.Wrapped(Red, "未检测到 Lifestream 跨服 IPC，请确认已启用 Lifestream 插件。");
+        if (_config.AutoWorldHopForBookFates)
+        {
+            var hopMin = Math.Clamp(_config.WorldHopWaitMinutes, 0, 15);
+            var hopFmt = hopMin <= 0 ? "确认未刷后立即跨服（15秒）" : "无 FATE 等 %d 分钟跨服";
+            if (ImGui.SliderInt("跨服等待时长（分钟）##worldHopWait", ref hopMin, 0, 15, hopFmt))
+            {
+                _config.WorldHopWaitMinutes = hopMin;
+                _dirty = true;
+            }
+            Ui.Tooltip("在当前服务器未发现目标 FATE 时等待多久后自动跨服（0–15 分钟）。\n" +
+                "0 表示进图确认 15 秒未刷新即刻换服；跨服顺序每轮不重复遍历全大区服务器。");
+        }
 
         ImGui.Separator();
         ImGui.TextDisabled("传送");

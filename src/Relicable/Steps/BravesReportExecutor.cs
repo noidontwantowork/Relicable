@@ -29,11 +29,8 @@ namespace Relicable.Steps;
 public sealed class BravesReportExecutor : ITaskExecutor, IManualStop
 {
     private const long AdvanceGraceMs = 4000;    // after the dialog ends, wait for the sequence to change
-    // Request open but Hand Over never enables. Long enough for the player to place the requested
-    // items in the window by hand: the game only AUTO-fills Key Items, so a quest asking for normal
-    // items (Bombard Core / Sacred Spring Water / the vendor item) leaves the button disabled until
-    // they are picked. The executor still clicks Hand Over the moment it enables.
-    private const long HandOverStuckMs = 60000;
+    // Request open and still disabled after multiple auto-fill passes -> required items are missing.
+    private const long MissingItemsTimeoutMs = 8000;
     private const long ActionCooldownMs = 400;
 
     public StepType Handles => StepType.BravesReport;
@@ -44,6 +41,7 @@ public sealed class BravesReportExecutor : ITaskExecutor, IManualStop
 
     private readonly AetheryteTeleportExecutor _teleport = new();
     private readonly NpcInteractor _npc = new();
+    private readonly RequestHandOverDriver _handOver = new();
 
     private Phase _phase;
     private string _quest = string.Empty;
@@ -63,6 +61,7 @@ public sealed class BravesReportExecutor : ITaskExecutor, IManualStop
         _doneDeadline = 0;
         _handOverBlockedSince = 0;
         _lastAction = 0;
+        _handOver.Reset();
         ManualStopReason = string.Empty;
 
         _quest = ctx.CurrentObjective?.BravesQuest ?? string.Empty;
@@ -178,14 +177,12 @@ public sealed class BravesReportExecutor : ITaskExecutor, IManualStop
                 if (p == InteractionPhase.Failed)
                     return ExecutorStatus.Failed;
 
-                // Hand-over window has sat with "Hand Over" disabled too long -> the step needs items we
-                // have not gathered (vendor/crafted/seals). Stop with guidance rather than wait forever.
-                if (_handOverBlockedSince != 0 && Environment.TickCount64 - _handOverBlockedSince > HandOverStuckMs)
+                // Hand-over window has stayed disabled after multiple auto-fill passes -> the step
+                // needs items we have not gathered (vendor/crafted/seals/HQ). Fail with guidance.
+                if (_handOverBlockedSince != 0 && Environment.TickCount64 - _handOverBlockedSince > MissingItemsTimeoutMs)
                 {
-                    DebugLog.Warn($"Braves report ({_quest}): {NpcName()}'s hand-over window stayed disabled for " +
-                                  $"{HandOverStuckMs / 1000}s. If the requested items are in your bags, pick them " +
-                                  "in the window by hand (the game only auto-fills Key Items) and run /relic start " +
-                                  "again; otherwise gather what is still missing (see /relic braves).");
+                    DebugLog.Warn($"Braves report ({_quest}): {NpcName()} 的递交窗口自动尝试填充全部槽位后「递交」仍不可用" +
+                                  $"（已持续 {MissingItemsTimeoutMs / 1000}s）。背包中缺少必需材料（商店/军票/诗学/HQ制作物），请打开 /relic braves 检查缺口。");
                     return ExecutorStatus.Failed;
                 }
 
@@ -212,67 +209,61 @@ public sealed class BravesReportExecutor : ITaskExecutor, IManualStop
         }
     }
 
-    // Drive the two quest turn-in windows via ECommons' AddonMaster. Returns true while either is open.
-    // Hand over ONLY when the game has enabled it (all required items present); track how long it stays
-    // disabled so the caller can fail on missing items. The quest-advance summary (JournalResult) is
-    // confirmed with Complete.
+    // Drive quest selection, Request auto-fill (including normal/HQ items via ContextIconMenu /
+    // ContextMenu), HQ confirmations (SelectYesno), SelectOk, JournalResult, and Talk subtitles.
+    // Returns true while any turn-in or dialogue window is open.
     private bool DriveTurnIn()
     {
-        var throttled = Environment.TickCount64 - _lastAction < ActionCooldownMs;
+        var windowBusy = _handOver.Tick(
+            $"Braves report ({_quest})",
+            allowAccept: false,
+            allowComplete: true,
+            allowYesNo: true,
+            preferHq: true);
 
-        if (TryGetAddonMaster<AddonMaster.Request>("Request", out var req) && req.IsAddonReady)
+        if (_handOver.AppearsMissingItems)
         {
-            if (req.IsHandOverEnabled)
-            {
-                _handOverBlockedSince = 0;
-                if (!throttled)
-                {
-                    _lastAction = Environment.TickCount64;
-                    req.HandOver();
-                    DebugLog.Info($"Braves report ({_quest}): handing over the obtained items.");
-                }
-            }
-            else if (_handOverBlockedSince == 0)
+            if (_handOverBlockedSince == 0)
             {
                 _handOverBlockedSince = Environment.TickCount64;
-                if (!DialogueMenu.IsOpen("Inventory"))
-                {
-                    // No item picker visible: the requested items are simply not in the bags.
-                    DebugLog.Info($"Braves report ({_quest}): hand-over window open but 递交 is disabled -- " +
-                                  "the requested items are not all in your bags yet.");
-                }
-                else
-                {
-                    DebugLog.Info($"Braves report ({_quest}): hand-over window open but 递交 is disabled. This " +
-                                  "request asks for normal items, so pick them in the window by hand; the plugin " +
-                                  "clicks 递交 as soon as it enables.");
-                }
+                DebugLog.Info($"Braves report ({_quest}): 自动填充后「递交」仍不可用，等待确认是否缺少材料...");
             }
-            return true;
         }
-        _handOverBlockedSince = 0;
-
-        if (TryGetAddonMaster<AddonMaster.JournalResult>("JournalResult", out var jr) && jr.IsAddonReady)
+        else
         {
-            if (!throttled)
+            _handOverBlockedSince = 0;
+        }
+
+        if (windowBusy)
+            return true;
+
+        var now = Environment.TickCount64;
+        var throttled = now - _lastAction < ActionCooldownMs;
+        if (!throttled)
+        {
+            // NPC may open a quest list (SelectIconString / SelectString) when multiple quests are available.
+            if (!string.IsNullOrEmpty(_quest))
             {
-                _lastAction = Environment.TickCount64;
-                jr.Complete();
-                DebugLog.Info($"Braves report ({_quest}): confirming the quest advance.");
+                if (DialogueMenu.IsOpen("SelectIconString") && DialogueMenu.SelectByTextSafe("SelectIconString", _quest))
+                {
+                    _lastAction = now;
+                    return true;
+                }
+                if (DialogueMenu.IsOpen("SelectString") && DialogueMenu.SelectByTextSafe("SelectString", _quest))
+                {
+                    _lastAction = now;
+                    return true;
+                }
             }
-            return true;
+
+            if (DialogueMenu.ClickTalkIfIdle())
+            {
+                _lastAction = now;
+                return true;
+            }
         }
 
-        // Drive the subtitle ourselves. This used to be TextAdvance's job, but the user can turn that
-        // OFF (it surfaced here as a silent failure), and then a plain Talk parks the whole report
-        // with no visible error. Only clicks when no Request/JournalResult/list owns the screen.
-        if (!throttled && DialogueMenu.ClickTalkIfIdle())
-        {
-            _lastAction = Environment.TickCount64;
-            return true;
-        }
-
-        return false;
+        return RequestHandOverDriver.IsTurnInWindowOpen() || DialogueMenu.IsOpen("SelectIconString") || DialogueMenu.IsOpen("SelectString");
     }
 
     private string NpcName() => BravesData.TurnInNpc(_quest, _startSeq).Npc is { Length: > 0 } n ? n : "the quest";

@@ -24,7 +24,7 @@ public sealed class MateriaPlanner : IMateriaPriceSource, IMateriaStockSource
     // Region group row id (WorldDCGroupType.Region) -> Universalis region name.
     private static readonly Dictionary<uint, string> RegionNames = new()
     {
-        [1] = "Japan", [2] = "North-America", [3] = "Europe", [4] = "Oceania",
+        [1] = "Japan", [2] = "North-America", [3] = "Europe", [4] = "Oceania", [5] = "中国",
     };
 
     public MateriaPlanner(Configuration config, UniversalisClient universalis)

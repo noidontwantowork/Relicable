@@ -149,10 +149,10 @@ public static class BaseRelicHuntGenerator
     {
         var geroltAetheryte = Locations.AetheryteForTerritory(BaseRelicData.GeroltTerritory, BaseRelicData.GeroltPosition);
 
-        // seq 0: accept the relic quest from Gerolt. TextAdvance carries the accept dialogue.
+        // seq 0: accept the relic quest from Gerolt.
         result.Add(BuildStartObjective(job, 0, "accept",
             $"{RelicJobs.DisplayName(job)}：接取 复苏的上古武器（{data.RelicWeaponName}）（盖罗尔特，林场水车）",
-            GeroltSteps(geroltAetheryte)));
+            GeroltSteps(job, geroltAetheryte)));
 
         // seq 1: recover the broken weapon from the beastman stronghold. Teleport to the zone, then
         // find + open the coffer (the executor streams it in near the anchor and walks fully onto it).
@@ -205,12 +205,11 @@ public static class BaseRelicHuntGenerator
         // to, because the controller runs its own accept watchdog for that sequence.
         result.Add(BuildStartObjective(job, 2, "report-broken-weapon",
             $"{RelicJobs.DisplayName(job)}：上交破损的 {data.RelicWeaponName}（盖罗尔特，林场水车）",
-            GeroltSteps(geroltAetheryte, advancesQuestFromSequence: 2)));
+            GeroltSteps(job, geroltAetheryte, advancesQuestFromSequence: 2)));
     }
 
-    // Teleport to Gerolt's zone (when an aetheryte resolves) then interact with him; TextAdvance
-    // carries the accept / turn-in dialogue. Mirrors the between-trial Gerolt turn-ins below.
-    private static List<StepData> GeroltSteps(uint geroltAetheryte, int advancesQuestFromSequence = 0)
+    // Teleport to Gerolt's zone (when an aetheryte resolves) then interact with him.
+    private static List<StepData> GeroltSteps(RelicJob job, uint geroltAetheryte, int advancesQuestFromSequence = 0)
     {
         var steps = new List<StepData>();
         if (geroltAetheryte != 0)
@@ -221,6 +220,8 @@ public static class BaseRelicHuntGenerator
             NpcDataId = BaseRelicData.GeroltDataId,
             Position = BaseRelicData.GeroltPosition,
             AdvancesQuestFromSequence = advancesQuestFromSequence,
+            QuestId = BaseRelicData.QuestIdFor(job),
+            QuestName = BaseRelicData.RelicQuestNameFor(job),
         });
         return steps;
     }
@@ -273,6 +274,8 @@ public static class BaseRelicHuntGenerator
             // so success shows up as the quest COMPLETING -- the verification treats a sequence of 0
             // (a finished, or unreadable, quest) as credited, which is what covers that.
             AdvancesQuestFromSequence = 19,
+            QuestId = BaseRelicData.QuestIdFor(job),
+            QuestName = BaseRelicData.RelicQuestNameFor(job),
         });
         // EQUIP the finished relic. Gerolt hands it over UNEQUIPPED, and the engine reads which stage
         // a character is on from the weapon in their hands -- so until this runs the line looks
@@ -337,6 +340,8 @@ public static class BaseRelicHuntGenerator
             // executor check that it did, instead of accepting "the conversation ended" as proof --
             // see StepData.AdvancesQuestFromSequence for what accepting it cost.
             AdvancesQuestFromSequence = activeSeq,
+            QuestId = BaseRelicData.QuestIdFor(job),
+            QuestName = BaseRelicData.RelicQuestNameFor(job),
         });
         // Equip what the turn-in just handed over (the unfinished relic at sequence 9), so the next
         // objective does not travel to the hunt with it sitting in a bag.

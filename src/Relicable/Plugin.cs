@@ -83,6 +83,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly Steps.RetainerFetchRunner _bravesFetch;
     private readonly BaseRelic.PrerequisiteChecker _prereqChecker;
     private readonly BaseRelicWindow _baseRelicWindow;
+    private readonly ZodiacProgressWindow _progressWindow;
     private readonly External.AutoDutyIpc _autoDuty;
     private readonly Braves.RelicNoteBookHook _bookHook;
     private readonly External.IfritBurstRotationSwap _burstRotationSwap;
@@ -218,6 +219,9 @@ public sealed class Plugin : IDalamudPlugin
             new NovusUpgradeExecutor(),
             new NexusSoulglazeGateExecutor(),
             new NexusUpgradeExecutor(),
+            new BravesUpgradeExecutor(),
+            new ZetaUpgradeExecutor(),
+            new StageQuestExecutor(),
             new AcquireZenithMistExecutor(),
             new ZenithTradeExecutor(),
             new BravesReportExecutor(),
@@ -269,10 +273,11 @@ public sealed class Plugin : IDalamudPlugin
         // Base-relic questmap: the Questionable-style journal for A Relic Reborn (prerequisites,
         // parts, materials), rendered live from the PrerequisiteChecker report.
         _baseRelicWindow = new BaseRelicWindow(_prereqChecker, _config, artisanLists);
+        _progressWindow = new ZodiacProgressWindow();
 
         _mainWindow = new MainWindow(
             _controller, _config, navmesh, artisanLists,
-            _novusWindow.Toggle, _bravesWindow.Toggle, _baseRelicWindow.Toggle,
+            _novusWindow.Toggle, _bravesWindow.Toggle, _baseRelicWindow.Toggle, _progressWindow.Toggle,
             () => PluginInterface.SavePluginConfig(_config),
             // Deferred: _configWindow is assigned on the next line, so a method group here would
             // capture the still-null field. The lambda reads it when the cog is actually clicked
@@ -289,6 +294,7 @@ public sealed class Plugin : IDalamudPlugin
         _windowSystem.AddWindow(_novusWindow);
         _windowSystem.AddWindow(_bravesWindow);
         _windowSystem.AddWindow(_baseRelicWindow);
+        _windowSystem.AddWindow(_progressWindow);
 
         PluginInterface.UiBuilder.Draw += _windowSystem.Draw;
         PluginInterface.UiBuilder.OpenMainUi += OpenMainUi;
@@ -296,7 +302,7 @@ public sealed class Plugin : IDalamudPlugin
 
         Commands.AddHandler("/relic", new CommandInfo(OnCommand)
         {
-            HelpMessage = "打开 Relicable 窗口。子命令：config、novus、braves、questmap、start、stop、reload、booksdone。",
+            HelpMessage = "打开 Relicable 窗口。子命令：config、novus、braves、questmap、progress、storage、start、stop、reload、booksdone。",
         });
 
         // Resolve the one native signature this plugin sig-scans (the retainer item command)
@@ -532,6 +538,8 @@ public sealed class Plugin : IDalamudPlugin
             case "novus": _novusWindow.Toggle(); break;
             case "braves": _bravesWindow.Toggle(); break;
             case "questmap": _baseRelicWindow.Toggle(); break;
+            case "progress":
+            case "storage": _progressWindow.Toggle(); break;
             case "start":
                 if (!_controller.Start())
                 {

@@ -69,10 +69,18 @@ public static class BaseRelicState
         => BaseRelicData.RelicQuestNameFor(job);
 
     // The resolved relic-quest row id for a job (0 if the title did not resolve).
+    // Falls back to the verified static Quest id table so per-job lookups never return 0 or
+    // cross-read another job's active quest.
     public static uint RelicQuestIdFor(RelicJob job)
     {
         var name = RelicQuestNameFor(job);
-        return string.IsNullOrEmpty(name) ? 0u : BaseRelicCatalog.QuestId(name);
+        if (!string.IsNullOrEmpty(name))
+        {
+            var id = BaseRelicCatalog.QuestId(name);
+            if (id != 0)
+                return id;
+        }
+        return BaseRelicData.QuestIdFor(job);
     }
 
     // The live quest sequence for a job's relic quest (0 when not currently active).
@@ -131,24 +139,30 @@ public static class BaseRelicState
     public static bool RelicLineUnlocked()
     {
         var id = BaseRelicCatalog.QuestId(BaseRelicData.UnlockQuestName);
-        return id == 0 || GameState.IsQuestComplete(id);
+        if (id == 0)
+            id = 66241u; // 传说中的武器工匠
+        return GameState.IsQuestComplete(id);
     }
 
     // The controller gate: work the base-relic (Relic) stage rather than Atma+ when the
-    // equipped job's relic quest is in progress, OR has never been finished. An equipped
-    // unfinished relic must not advance the engine to Atma while its quest is still open.
-    // Returns false when not on a relic job (let normal selection run).
+    // equipped job's relic quest is in progress, OR has never been finished.
+    // Scoped to the active relic job FIRST so an alt job's unfinished Stage 1 quest in the
+    // journal never hijacks a higher-stage relic on the currently equipped job.
     public static bool ShouldWorkBaseRelic()
     {
-        // Base the gate on the ACTIVE job, not on any job: a player with one finished relic
-        // job equipped while ANOTHER job's "复苏的上古武器" quest is still open must be routed to
-        // Atma (Zenith/魂晶) for the equipped weapon, not stopped with "这个职业的初始古武已经完成".
-        // IsAnyRelicQuestActive remains only as the fallback for an unresolvable job (e.g. an
-        // Arcanist whose two candidate quests are both absent), where a per-job read is impossible.
         var job = ActiveRelicJob();
-        if (job == RelicJob.None)
-            return IsAnyRelicQuestActive();
-        return IsBaseRelicInProgress(job) || !IsBaseRelicObtained(job);
+        if (job != RelicJob.None)
+        {
+            if (IsBaseRelicInProgress(job))
+                return true;
+            if (IsBaseRelicObtained(job))
+                return false;
+            if (GameState.HighestHeldRelicStage(job) >= RelicStage.Atma
+                || GameState.ActiveJobHasBareBaseRelic())
+                return false;
+            return true;
+        }
+        return IsAnyRelicQuestActive();
     }
 
     // The relic stage to treat as "current" for display / reporting. The equipped weapon is
@@ -210,20 +224,6 @@ public static class BaseRelicState
     // CBT Atma delegation keys on -- an alt job's pending relic parked in the armoury must NOT
     // interrupt a run on the equipped weapon; the inventory-wide NeedsZenith is for guidance.
     public static bool EquippedNeedsZenith() => GameState.EquippedZenithPending();
-
-    // Per-job Zenith gate: true when the given job's bare base relic is still awaiting the Furnace
-    // trade, WHEREVER it sits -- hands, armoury chest, or bags. The base quest hands the finished
-    // relic back UNEQUIPPED, so the equipped-only check above reads false and the engine used to
-    // fall straight through to the 12-atma FATE farm. That farm only counts with a Zenith weapon
-    // equipped, so it would burn FATEs forever without ever progressing. This gate holds the run
-    // at the trade until the job actually owns its Zenith form.
-    public static bool NeedsZenithFor(RelicJob job)
-    {
-        foreach (var itemId in GameState.ZenithPendingWeapons().Keys)
-            if (job == RelicJob.None || RelicWeaponStages.JobOf(itemId) == job)
-                return true;
-        return false;
-    }
 
     // "Curtana, Bravura x2" style list of the pending weapons for the UI and reports;
     // a count is only appended when several of the same weapon share the stage.

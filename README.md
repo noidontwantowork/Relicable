@@ -223,3 +223,75 @@ Relicable 版权所有 (C) 2026 OmegaJackie，以 [AGPL-3.0](LICENSE) 授权。
 11. **天极交易前把武器搬进背包**
     冶炼炉交易列表只读取背包，旧逻辑可能把半成品留在军械库而交易窗口列不出。现在交易
     前会把本次要交易的目标武器移入背包。
+### 四、Shieldhelder 1.6.0.10 功能移植
+
+12. **通用任务交付驱动（RequestHandOverDriver）**
+    参照 Shieldhelder 重写交付窗口驱动：不依赖 TextAdvance 自动完成 Request 槽位填充（双排
+    AtkComponentDragDrop 检测）、ContextIconMenu / ContextMenu 选道具（支持优先 HQ）、
+    SelectYesno / SelectOk / JournalResult 确认与缺失物品判定；同时保留国服专用逻辑：
+    InventoryType.HandIn 普通道具预填充、国服 SelectString（是/否）确认、HandOverRequest
+    安全取按钮与 JournalAccept 非接取步骤自动拒绝。TurnInItems、StageQuest 等执行器会按
+    已知目标物品传入 handInItemId。
+
+13. **一次性阶段任务自动执行（StageQuestExecutor）**
+    自动推进 9 个纯对话/交付的一次性任务：66241、66971、66972、66998、67000、65742、65892、
+    65897、66096，NPC 由 Lumina Quest 表实时解析并自动跨图寻路。
+
+14. **绝灵化与重复武器再铸/觉醒**
+    接入 NexusSoulglazeGateExecutor（自动绝灵化）、BravesUpgradeExecutor（再铸黄道武器）、
+    ZetaUpgradeExecutor（黄道武器觉醒），覆盖首把与重复武器的分支。
+
+15. **存放扫描与古武进度总览**
+    新增 ItemStorageScanner、ZodiacProgressTracker 与 ZodiacProgressWindow，支持装备/背包/
+    军械库/鞍囊/雇员/投影台/爱藏品柜的物品扫描，以及 /relic progress、/relic storage
+    多职业进度矩阵与存放总览。
+
+16. **阶段门控与健壮性对齐**
+    基础古武/天极门控改用 ShouldWorkBaseRelic、ActiveJobHasBareBaseRelic、EquippedNeedsZenith
+    等更严密的判断；同步 MapCoords 统一公式、MapFlag 落旗同步、LocationNavigator 在
+    vnavmesh 不可用/无网格时快速失败、BravesData.Ensure 修复等改进。
+
+17. **保留的我方修复**
+    移植时保留我方 11 项国服修复（HandIn 填充、SelectString 确认、安全取按钮、国服
+    ShopExchangeItem 树形列表与回调兑换、按职业门控、天极全量扫描、启动自动穿天极、
+    交易前搬背包等），并修复 DialogueMenu.GetVisible 可见性以兼容我方 ZenithTradeExecutor。
+
+### 五、1.6.0.11 更新
+
+18. **跨服巡查文书 FATE（Qiolin 移植）**
+    新增配置 `AutoWorldHopForBookFates` 与 `WorldHopWaitMinutes`（默认 2 分钟）。当前
+    黄道文书仅剩 FATE 且当前服已确认全部未刷新时，等待设定的时长后经 Lifestream
+    （`CanWorldHop` / `ChangeWorldById` / `ChangeWorld`）在同大区公共服务器之间按不重复
+    顺序循环巡查；抵达后自动回选中并传送到目标地图检查。主窗口显示当前跨服/倒计时状态。
+
+19. **同区优先 FATE 剩余时间门槛（Qiolin 移植）**
+    新增配置 `PreferCoLocatedFateMinMinutes`（默认 2 分钟，0 = 不限制），替代原先固定的
+    180 秒门槛；可按剩余时间筛选优先接取的附近书籍 FATE。
+
+20. **BossMod Reborn 新版（7.5.8.35+）AI 耦合兼容修复**
+    BMR 7.5.8.16+ 中 `Presets.SetActive` 会隐式开启 AI 循环并驱动移动/打断读条，导致
+    FATE/理符出现“接近并选中目标但不攻击/不下坐骑”。现在无论战斗预设还是避让预设，
+    激活期间都通过 `BossMod.Config.SetTemporary("Relicable", ...)` 临时把
+    `ai.AllowActions` / `ai.FollowTarget` / `ai.FollowDuringCombat` /
+    `ai.FollowDuringActiveBossModule` / `ai.FollowOutOfCombat` 全部关闭并固定
+    `ai.FollowSlot=0`，使 AI 不再跟随玩家目标移动、不再抢占强制移动与读条；避让用的
+    `ai.ForbidMovement` 不会被打开，NormalMovement 避让照常工作。结束后
+    `ClearTemporary("Relicable")` 还原；不再对 BMR 发送 `/bmrai off`（那会使预设旋转
+    模块不执行）。
+
+21. **Navex 原生寻路**
+    检测到 Navex 本体的 `MoveExecutor` IPC（`Navex.Move.To` / `Move.Stop` /
+    `Move.CurrentPlanID`）时，`MoveCloseTo` / `MoveTo` 直接调用 Navex 的 Hybrid/Ground
+    模式（手动 Navex 飞行同款带起降过渡与地面回退的规划），不再经过 NavexBridge 的
+    vnavmesh 兼容层；Navmesh 状态查询合并 Navex 的规划/移动状态。未安装 Navex 时回退
+    原 vnavmesh 门面。
+
+22. **连续算路失败后改走地图旗标**
+    Navex 通过 `Navex.Plan.GetInfo` 检测 `PlanFailed`，vnavmesh 路径则按超时未进入
+    寻路/移动判定；同一目的地连续 5 次算路失败后，停止对该坐标重试，改由
+    `Navex.Query.ResolveFlag`（或 vnavmesh `FlagToPoint`）解析 Relicable 放置的地图旗标
+    位置并前往，彻底绕开高度探测落在不可达点的问题。请求目标变化或 `Stop()` 时重置。
+
+23. **依赖页面与配置更新**
+    依赖页面新增可选的 `Navex` 条目（GitHub 项目页与插件仓库链接），修正
+    `AutoRetainer` 名称里多余的“（可选）”后缀（必需性仍由单独的标签显示）。

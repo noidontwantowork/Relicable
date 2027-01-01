@@ -218,6 +218,10 @@ public sealed class NovusWindow : Window
         ImGui.SameLine();
         if (ImGui.Button("保存设置"))
             _saveConfig();
+        ImGui.SameLine();
+        if (ImGui.Button("市场交易板（海都）##novusmb"))
+            Steps.LocationNavigator.GoWorld(ClassWeaponSteps.MarketBoardTerritory, ClassWeaponSteps.MarketBoardWorld);
+        Ui.Tooltip("传送至利姆萨·罗敏萨下层甲板并直接走向市场交易板（打开市场后点击下方魔晶石名即可一键搜索）。");
     }
 
     // Infuse / Fetch run via the NovusActionRunner, ticked by the plugin independently
@@ -434,14 +438,42 @@ public sealed class NovusWindow : Window
             $"点击在已打开的市场交易板搜索 {fullName}；未打开时，名称会复制到剪贴板。");
     }
 
+    private long _lastStorageScanTicks;
+    private Dictionary<string, int> _finderMateriaByLocation = new();
+
     private void DrawRetainers()
     {
-        ImGui.TextDisabled("雇员魔晶石（召唤铃处扫描）");
+        ImGui.TextDisabled("雇员与鞍囊魔晶石（召唤铃扫描 + 游戏内 ItemFinder 缓存）");
+
+        var now = Environment.TickCount64;
+        if (now - _lastStorageScanTicks >= 1500)
+        {
+            _lastStorageScanTicks = now;
+            var scanned = ItemStorageScanner.ScanItems(new List<uint>(MateriaCatalog.AllMateriaItemIds()));
+            var byLoc = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var sum in scanned.Values)
+            {
+                foreach (var hit in sum.Hits)
+                {
+                    if (hit.Bucket is not (StorageBucket.Retainer or StorageBucket.SaddleBag))
+                        continue;
+                    byLoc[hit.Label] = byLoc.GetValueOrDefault(hit.Label) + hit.Quantity;
+                }
+            }
+            _finderMateriaByLocation = byLoc;
+        }
+
+        if (_finderMateriaByLocation.Count > 0)
+        {
+            foreach (var kv in _finderMateriaByLocation)
+                ImGui.BulletText($"[游戏缓存] {kv.Key}：{kv.Value} 颗目录内魔晶石");
+        }
 
         var cache = _config.RetainerMateria;
         if (cache.Retainers.Count == 0)
         {
-            ImGui.TextColored(Grey, "尚未扫描任何雇员。在召唤铃处依次打开每个雇员一次（或让 AutoRetainer 运行）以记录其持有内容。");
+            if (_finderMateriaByLocation.Count == 0)
+                ImGui.TextColored(Grey, "尚未扫描到雇员/鞍囊魔晶石。在召唤铃处依次打开每个雇员一次（或让 AutoRetainer 运行）以记录精确库存。");
             return;
         }
 
@@ -451,7 +483,7 @@ public sealed class NovusWindow : Window
             foreach (var v in r.Materia.Values)
                 total += v;
             var when = DateTimeOffset.FromUnixTimeSeconds(r.ScannedAtUnix).ToLocalTime();
-            ImGui.BulletText($"{r.RetainerName}：{total} 个目录内魔晶石（{r.Materia.Count} 叠），扫描于 {when:MM-dd HH:mm}");
+            ImGui.BulletText($"[召唤铃扫描] {r.RetainerName}：{total} 个目录内魔晶石（{r.Materia.Count} 叠），扫描于 {when:MM-dd HH:mm}");
         }
     }
 

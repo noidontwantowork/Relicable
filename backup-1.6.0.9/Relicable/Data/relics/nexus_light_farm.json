@@ -1,0 +1,22 @@
+{
+  // Nexus stage: accumulate 2000 Light. Light is read live from the equipped Novus
+  // relic, so completion is the real LightGauge (full at 2000) and the farm auto-stops
+  // the moment it fills. The farm duty, loop cap, and unsynced flag come from the
+  // config window ("Nexus (Light farm)" section), defaulting to the Bowl of Embers
+  // (Extreme) run unsynced via AutoDuty. The equip step must come first: Light is only read from
+  // the equipped Novus relic, and the upgrade that produced it hands it back unequipped.
+  // The nexus-soulglaze gate sorts before this objective and stops once for the manual
+  // "注入武器的灵魂" / 绝灵化 step; this farm only runs after the player starts again.
+  "stage": "Nexus",
+  "book": 0,
+  "id": "nexus-light-farm",
+  "displayName": "将光之力刷到 2000（伊弗利特歼殛战，经 AutoDuty 解限执行）",
+  "steps": [
+    // Light is read from the EQUIPPED Novus relic, and the Novus upgrade hands the new weapon
+    // back UNEQUIPPED (both pieces), so the farm must put it on first or every clear credits
+    // nothing. Paladin: this also equips the second piece, whose gauge fills in parallel.
+    { "type": "EnsureRelicEquipped" },
+    { "type": "EnterDuty" }
+  ],
+  "completion": { "kind": "LightGauge" }
+}

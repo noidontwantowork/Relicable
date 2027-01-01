@@ -1,5 +1,7 @@
 using System.Numerics;
+using Dalamud.Game.Text.SeStringHandling.Payloads;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
+using Relicable.Data;
 
 namespace Relicable.Steps;
 
@@ -39,11 +41,29 @@ public static unsafe class MapFlag
         }
     }
 
-    // Drop the flag AND pop the map window open on it -- the visible "click a book entry" behaviour
-    // (SetFlagMapMarker alone only sets the flag silently, without opening the map).
-    // Returns false if the map agent is unavailable.
+    // Drop the flag AND pop the map window open on it -- the visible "click a book entry" behaviour.
+    // Converts world coordinates using the TARGET territory's own Map sheet and opens via
+    // MapLinkPayload so cross-zone flags (e.g. flagging Limsa Lominsa from North Shroud) never get
+    // shifted by the current zone's map scale/offsets.
     public static bool SetAndOpen(uint territoryId, uint mapId, Vector3 world)
     {
+        if (territoryId != 0 && mapId != 0)
+        {
+            try
+            {
+                var (mapX, mapY) = MapCoords.WorldToMap(territoryId, world);
+                Plugin.GameGui.OpenMapWithMapLink(new MapLinkPayload(territoryId, mapId, mapX, mapY));
+                // Also drop the actual AgentMap flag marker so TryGetFlag and vnavmesh's
+                // Query.Mesh.FlagToPoint / /vnav flyflag always see the destination.
+                Set(territoryId, mapId, world);
+                return true;
+            }
+            catch
+            {
+                // Fall back to AgentMap below.
+            }
+        }
+
         var map = AgentMap.Instance();
         if (map == null)
             return false;

@@ -26,16 +26,16 @@ namespace Relicable.External;
 //   BossMod.Presets.Create, and activates THAT by default, so the backend works out of
 //   the box with no user preset setup. See BossModRebornRelicPreset for the full rationale.
 //
-// BMR's AI loop (/bmrai) is kept OFF everywhere -- including FATEs. Under BMR the AI
-// loop CANNOT run alongside an IPC-activated preset: /bmrai on routes through
-// SwitchToFollow -> SwitchToIdle, which nulls the active preset, and while the AI is
-// engaged AIBehaviour reassigns the active preset EVERY FRAME from the AI's own
-// AIAutorotPresetName slot (AIManager.cs / AIBehaviour.cs:113, verified) -- stomping
-// Relicable's SetActive'd preset so the rotation never fires. The old integration
-// turned the AI on at FATEs for movement help; that is unnecessary now (the FATE
-// executor navigates into the ring and closes on each mob itself) and actively harmful
-// under BMR. Engage force-sends /bmrai off (edge-triggered) so a user-enabled AI loop
-// cannot silently stomp the preset mid-run.
+// BMR 7.5.8.35+ runs preset modules ONLY while its AI loop is running, and
+// BossMod.Presets.SetActive starts that AI itself: ai.SetPreset(preset, true) calls
+// SwitchToFollow when the AI was idle. The AI then moves the player toward the hard target
+// every frame -- AIController sets HoldCasts / MaxCastTime = 0 while a move would interrupt
+// a cast (cast-time actions get skipped: "targets but never attacks"), and MovementOverride
+// holds the character moving (dismount is rejected: "never dismounts"). Relicable therefore
+// keeps the preset activated (so the rotation executes) but pins the started AI through
+// BossModRebornPresetControl's temporary config overrides (ai.ForbidMovement=true,
+// ai.AllowActions=false) for as long as the preset is active. Clearing the preset restores
+// BMR's own config; no /bmrai command is needed.
 public sealed class BossModRebornCombatBackend : ICombatBackend
 {
     private readonly Configuration _config;
@@ -48,14 +48,11 @@ public sealed class BossModRebornCombatBackend : ICombatBackend
     // its shipped rotation preset instead of relying on the user to hand-create one.
     private readonly ICallGateSubscriber<string, bool, bool>? _createPreset;
 
-    // The AI-loop state (/bmrai on|off) we last sent, so the native command is issued only on a
-    // change. null after a resync = unknown; force the next send.
-    private bool? _aiSent;
-
     // One-shot latches: install the shipped preset and set ClearPresetOnCombatEnd once per
     // session; cache the resolved preset name (recomputed on resync) to avoid a per-tick IPC.
     private bool _installed;
     private bool _configuredCombatEnd;
+    private bool _warnedAiPreset;
     private string? _resolvedPreset;
 
     public BossModRebornCombatBackend(IDalamudPluginInterface pi, Configuration config)
@@ -71,16 +68,11 @@ public sealed class BossModRebornCombatBackend : ICombatBackend
     public void EnableAuto() => Engage();
     public void EnableManual() => Engage();
 
-    public void Disable()
-    {
-        _control.Clear();
-        // Keep BMR's AI loop off on the way out too, so a stopped step cannot leave it driving.
-        SetAi(false);
-    }
+    // Clearing our preset also releases the temporary AI hold (see BossModRebornPresetControl).
+    public void Disable() => _control.Clear();
 
-    // No FATE-specific tuning under BMR: the AI loop must stay off (see the class note -- it
-    // stomps the active preset every frame), and the Manual-targeting preset already rotates
-    // on the hard target the FATE executor sets.
+    // No FATE-specific tuning under BMR: the Manual-targeting preset already rotates on the
+    // hard target the FATE executor sets, and the AI movement hold covers FATE mobs too.
     public void ConfigureForFate() { }
 
     // BMR's rotation preset (Targeting = Manual) acts strictly on Relicable's current hard
@@ -91,19 +83,18 @@ public sealed class BossModRebornCombatBackend : ICombatBackend
     public void ResyncNextDispatch()
     {
         _control.Resync();
-        _aiSent = null;         // force the next Enable/Disable to re-send the AI-off state
         _resolvedPreset = null; // re-resolve the preset name (the config may have changed)
+        _warnedAiPreset = false;
         // Re-install too: the preset's CONTENTS now depend on UseBossModRebornAvoidance, so
         // without this the avoidance checkbox stayed inert until a plugin reload. Resync runs at
         // each step start, not per tick, so this is one Presets.Create per step at most.
         _installed = false;
     }
 
-    // Activate the rotation preset and set BMR's AI loop for the current mode. The preset is
-    // Relicable's shipped Manual-targeting rotation preset (auto-installed) unless the user configured
-    // a valid custom one, so BMR casts the rotation on Relicable's current hard target -- including
-    // a neutral, non-aggroed relic-note mob. Native command via ECommons.Chat because Dalamud's
-    // ICommandManager.ProcessCommand silently drops /bmr*.
+    // Activate the rotation preset. The preset is Relicable's shipped Manual-targeting rotation
+    // preset (auto-installed) unless the user configured a valid custom one, so BMR casts the
+    // rotation on Relicable's current hard target -- including a neutral, non-aggroed relic-note
+    // mob. The preset control pauses BMR's auto-started AI movement/targeting for us.
     private void Engage()
     {
         EnsureInstalled();
@@ -111,14 +102,17 @@ public sealed class BossModRebornCombatBackend : ICombatBackend
 
         var preset = Resolve();
 
-        // Warn about a movement/AI preset once per AI-state edge -- such a preset silently fails
+        // Warn about a movement/AI preset once per resync -- such a preset silently fails
         // to pull the neutral mob (it targets/moves on its own). The shipped preset never trips
         // this; it only guards a user-set custom preset name.
-        if (SetAi(false) && LooksLikeAiPreset(preset))
+        if (!_warnedAiPreset && LooksLikeAiPreset(preset))
+        {
+            _warnedAiPreset = true;
             Diagnostics.DebugLog.Warn(
                 $"BossMod Reborn combat preset '{preset}' is an AI/movement preset; it will NOT reliably pull " +
                 "neutral (non-aggroed) relic mobs. Clear the combat preset field in /relic config " +
                 $"to use Relicable's built-in '{BossModRebornRelicPreset.Name}' preset (recommended).");
+        }
 
         _control.Activate(preset);
     }
@@ -209,25 +203,6 @@ public sealed class BossModRebornCombatBackend : ICombatBackend
             catch { /* probe failed; try the configured name as-is */ }
         }
         return configured;
-    }
-
-    // Send "/bmrai on" or "/bmrai off" only when the desired state differs from what we last sent
-    // (edge-triggered). Returns true when a command was actually issued (the state changed).
-    // /bmrai is BMR's own AI command (AIManager.cs).
-    private bool SetAi(bool on)
-    {
-        if (_aiSent == on)
-            return false;
-        try
-        {
-            ECommons.Automation.Chat.ExecuteCommand(on ? "/bmrai on" : "/bmrai off");
-        }
-        catch (Exception ex)
-        {
-            Diagnostics.DebugLog.Warn($"BossMod Reborn backend: '/bmrai {(on ? "on" : "off")}' failed: {ex.Message}");
-        }
-        _aiSent = on;
-        return true;
     }
 
     // True when a preset name looks like an AI/movement preset rather than a rotation-only one -- the

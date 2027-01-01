@@ -53,15 +53,17 @@ public sealed class BravesAcceptExecutor : ITaskExecutor, IManualStop
     private long _menuSince;
     private string _lastMenuSig = string.Empty;
 
-    // Is a Braves stage quest already in hand? Accepted (a live sequence) always counts. Completed
-    // counts only for the ONE-TIME umbrella quest: the four material quests are REPEATABLE, so a
-    // completed one still has to be re-accepted for the next weapon and must never read as in hand --
-    // that difference is why this is not a plain IsQuestComplete.
+    // Is a Braves stage quest already in hand?
+    // The one-time umbrella quest ("踏上黄道的征途", 65892) MUST BE COMPLETED before the four
+    // material quests are offered (PreviousQuest[0] = 65892), so merely accepting it is NOT enough.
+    // The four material quests are repeatable and count as in-hand only while currently active.
     public static bool IsInHand(string questName)
     {
         var id = BravesData.MaterialQuestId(questName);
         if (id == 0)
             return false;
+        if (string.Equals(questName?.Trim(), BravesData.QuestZodiac, StringComparison.OrdinalIgnoreCase))
+            return GameState.IsQuestComplete(id);
         if (GameState.QuestSequence(id) != 0)
             return true;
         foreach (var repeatable in BravesData.MaterialQuests)
@@ -294,10 +296,16 @@ public sealed class BravesAcceptExecutor : ITaskExecutor, IManualStop
             }
             else
             {
-                foreach (var addon in MenuAddons)
-                    if (DialogueMenu.IsOpen(addon) && DialogueMenu.SelectByTextSafe(addon, _quest))
-                        break;
-                DialogueMenu.ConfirmYes();
+                if (DialogueMenu.IsOpen("SelectOk"))
+                    DialogueMenu.ConfirmOk();
+                else if (DialogueMenu.IsOpen("SelectYesno"))
+                    DialogueMenu.ConfirmYes();
+                else
+                {
+                    foreach (var addon in MenuAddons)
+                        if (DialogueMenu.IsOpen(addon) && DialogueMenu.SelectByTextSafe(addon, _quest))
+                            break;
+                }
             }
         }
         return true;

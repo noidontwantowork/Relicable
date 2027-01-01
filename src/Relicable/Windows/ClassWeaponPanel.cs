@@ -64,7 +64,7 @@ internal static class ClassWeaponPanel
         ImGui.SameLine(0f, 0f);
         SearchLink(step.MateriaName, $"cwMateria{idSuffix}{step.Job}",
             $"{step.MateriaName}\n" +
-            $"在魔晶石镶嵌师处将 {step.MateriaCount} 个镶嵌到 {step.WeaponName}（需完成「Waking the Spirit」）。\n" +
+            $"在魔晶石镶嵌师处将 {step.MateriaCount} 个镶嵌到 {step.WeaponName}（需完成「情感传递之力」）。\n" +
             "点击在已打开的市场交易板搜索；未打开时，名称会复制到剪贴板。");
         ImGui.SameLine(0f, 0f);
         ImGui.TextUnformatted($" x{step.MateriaCount})");
@@ -87,7 +87,7 @@ internal static class ClassWeaponPanel
 
     private static void DrawActions(ClassWeaponStep step, ArtisanCraftingList artisan, string idSuffix)
     {
-        if (ImGui.Button($"市场交易板（Limsa）##cwMb{idSuffix}"))
+        if (ImGui.Button($"市场交易板（海都）##cwMb{idSuffix}"))
             LocationNavigator.GoWorld(ClassWeaponSteps.MarketBoardTerritory, ClassWeaponSteps.MarketBoardWorld);
         Ui.Tooltip($"标记距 {ClassWeaponSteps.MarketBoardLabel} 以太之光最近的市场交易板，传送 " +
                    "过去后走向标记。它离传送点最近，落地即在旁边；然后点击上方武器或魔晶石进行搜索。");

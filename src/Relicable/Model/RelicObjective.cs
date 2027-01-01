@@ -41,6 +41,9 @@ public enum CompletionKind
     // more materials are entrusted later, and it is never "done" in a way that survives being wrong.
     BravesMaterialsFetched,
     RelicNoteAdvanced, // Animus book auto-advance: the active RelicNote is no longer the finished Book (a new book was bought; a repeat relic WRAPS from the last book back to book 1, so "different", not "greater")
+    StageQuestDone, // One-time Zodiac stage quest (QuestId) completed (or reached StopAtSequence)
+    BravesUpgraded, // Nexus -> Zodiac Braves recreation/finisher done (il125 Braves weapon held/equipped)
+    ZetaUpgraded,   // Braves -> Zeta final awakening done (il135 Zeta weapon held/equipped)
     AllStepsDone,   // objective is purely procedural
 }
 
@@ -58,6 +61,10 @@ public sealed class CompletionCondition
 
     public uint ItemId { get; set; }
     public uint ExpectedRelicItemId { get; set; }
+
+    // StageQuestDone: full Quest-sheet row id and optional stop-at-sequence (0 = IsQuestComplete).
+    public uint QuestId { get; set; }
+    public int StopAtSequence { get; set; }
 
     // Display-only: which book this entry belongs to (not used for logic; the
     // active note is read live from RelicNote.RelicNoteId).

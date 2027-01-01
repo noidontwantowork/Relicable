@@ -87,7 +87,7 @@ public abstract class JalzahnUpgradeExecutorBase : ITaskExecutor, IPreconditionF
     // 该 item 是否属于本次要交付的那一组。默认按 TurnInStage；天极强化重写为 IsZenithWeapon。
     protected virtual bool IsTurnInPiece(uint itemId)
     {
-        if (TurnInStage is not { } stage || RelicWeaponStages.StageOf(itemId) != stage)
+        if (TurnInStage is not { } stage || GameState.StageOfItem(itemId) != stage)
             return false;
         var job = BaseRelicState.ActiveRelicJob();
         return job == RelicJob.None || RelicWeaponStages.JobOf(itemId) == job;
@@ -174,6 +174,7 @@ public abstract class JalzahnUpgradeExecutorBase : ITaskExecutor, IPreconditionF
 
     private readonly AetheryteTeleportExecutor _teleport = new();
     private readonly NpcInteractor _npc = new();
+    private readonly RequestHandOverDriver _handOver = new();
 
     private Phase _phase;
     private StepData? _teleStep;
@@ -212,6 +213,7 @@ public abstract class JalzahnUpgradeExecutorBase : ITaskExecutor, IPreconditionF
         _menuWeaponName = string.Empty;
         _unequipped = false;
         _prepWeaponId = 0;
+        _handOver.Reset();
         OnReset();
         _teleStep = null;
         _doneDeadline = 0;
@@ -483,6 +485,17 @@ public abstract class JalzahnUpgradeExecutorBase : ITaskExecutor, IPreconditionF
                     if (!string.IsNullOrEmpty(_npc.FailureReason))
                         _preconditionFailed = true;
                     return ExecutorStatus.Failed;
+                }
+
+                // Auto-drive Request (including normal-item slot filling via ContextIconMenu /
+                // ContextMenu), SelectOk, and JournalResult before menu list picks.
+                if (RequestHandOverDriver.IsTurnInWindowOpen() || DialogueMenu.IsOpen("SelectOk"))
+                {
+                    _handOver.Tick(FlowLabel, allowAccept: false, allowComplete: true, allowYesNo: true);
+                    if (!_handOver.AppearsMissingItems)
+                        _menuSince = Environment.TickCount64;
+                    _doneDeadline = 0;
+                    return ExecutorStatus.InProgress;
                 }
 
                 // Drive the menu chain whenever a list menu is open, even if the interactor reports the

@@ -295,6 +295,24 @@ public static class BravesData
     // reads "not delivered" and re-enables the exact re-accept loop the witness exists to stop.
     // The retry is rate-limited (the AutoDiscard pattern): QuestDelivered is asked per frame by
     // the planner window, and an unresolvable name must not rescan the whole Item sheet each call.
+    private static readonly Dictionary<string, uint> RewardItemIdFallbacks = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["«星天文书»"] = 9506u,
+        ["黄道物质"]   = 9507u,
+        ["黄道书卷"]   = 9508u,
+        ["无瑕的星光变石"] = 9509u,
+    };
+
+    private static readonly Dictionary<string, uint> QuestIdFallbacks = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [QuestZodiac] = 65892u,
+        [QuestPonze]  = 65893u,
+        [QuestLabor]  = 65894u,
+        [QuestMethod] = 65895u,
+        [QuestMother] = 65896u,
+        ["大器晚成"]  = 65897u,
+    };
+
     private static Dictionary<string, uint>? _rewardIds;
     private static Dictionary<string, uint>? _rewardPartial;
     private static long _rewardRetryAt;
@@ -350,7 +368,9 @@ public static class BravesData
                 }
             }
         }
-        return map.TryGetValue(name, out var id) ? id : 0u;
+        if (map.TryGetValue(name, out var id) && id != 0)
+            return id;
+        return RewardItemIdFallbacks.TryGetValue(name, out var fallback) ? fallback : 0u;
     }
 
     // True when the quest's reward item is in the bags: the quest is DELIVERED for the weapon in
@@ -542,13 +562,16 @@ public static class BravesData
 
     private static Dictionary<string, uint>? _questIds;
 
-    // Quest-sheet row id for a material quest name (case-insensitive), or 0.
+    // Quest-sheet row id for a material quest name (case-insensitive), or verified static fallback.
     public static uint MaterialQuestId(string questName)
     {
         if (string.IsNullOrWhiteSpace(questName))
             return 0;
+        var key = questName.Trim();
         _questIds ??= BuildQuestIds();
-        return _questIds.TryGetValue(questName.Trim(), out var id) ? id : 0u;
+        if (_questIds.TryGetValue(key, out var id) && id != 0)
+            return id;
+        return QuestIdFallbacks.TryGetValue(key, out var fallback) ? fallback : 0u;
     }
 
     private static Dictionary<string, uint> BuildQuestIds()
@@ -678,14 +701,20 @@ public static class BravesData
         return map;
     }
 
+    private static long _ensureRetryAt;
+    private static int _ensurePartialAttempts;
+
     private static void Ensure()
     {
         if (_resolved)
             return;
-        _resolved = true;
+        if (Environment.TickCount64 < _ensureRetryAt)
+            return;
+        _ensureRetryAt = Environment.TickCount64 + 2000;
 
         try
         {
+            Unresolved.Clear();
             var byName = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
             foreach (var item in Plugin.DataManager.GetExcelSheet<Item>())
             {
@@ -719,8 +748,17 @@ public static class BravesData
                     Unresolved.Add(m.ItemName);
             }
 
+            if (IdByName.Count > 0 && Unresolved.Count == 0)
+                _resolved = true;
+
             if (Unresolved.Count > 0)
-                Plugin.Log.Warning($"Relicable: Braves catalog has {Unresolved.Count} unresolved name(s): {string.Join(", ", Unresolved)}");
+            {
+                _ensurePartialAttempts++;
+                if (_ensurePartialAttempts == 1 || _ensurePartialAttempts == 5)
+                    Plugin.Log.Warning($"Relicable: Braves catalog has {Unresolved.Count} unresolved name(s): {string.Join(", ", Unresolved)}");
+                if (IdByName.Count > 0 && _ensurePartialAttempts >= 5)
+                    _resolved = true;
+            }
         }
         catch (Exception ex)
         {

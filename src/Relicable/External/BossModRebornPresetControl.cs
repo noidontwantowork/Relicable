@@ -30,6 +30,36 @@ internal sealed class BossModRebornPresetControl
     private readonly EdgeTrigger<string> _preset;
     private readonly string _label; // for logs: "avoidance" / "combat"
 
+    // BMR 7.5.8.16+ runs preset modules ONLY while its AI loop is running: Presets.SetActive ->
+    // ai.SetPreset(preset, true), which switches the AI to Follow when it was idle (Beh == null).
+    // That auto-started AI follows the player's hard target (FollowTarget=true, FollowDuringCombat,
+    // FollowOutOfCombat), which breaks Relicable in two ways:
+    //   - AIController publishes the movement through AIHints.SetForcedMovement(...) and HoldCasts,
+    //     so BMR's "BossMod.Movement.IsMoving" IPC reads true; Rotation Solver Reborn maps that to
+    //     DataCenter.BMRIsMoving and refuses its casted actions -> "targets the mob, never attacks";
+    //   - MovementOverride.DesiredDirection physically moves the character, interrupting casts and
+    //     making GetActionStatus(Dismount) fail -> "never dismounts".
+    // ForbidMovement is NOT usable here: AIBehaviour.PlanNavigation returns early on it, which also
+    // kills the avoidance NormalMovement is there to provide. Instead, temporarily pin the follow /
+    // targeting knobs through BMR's official per-owner temporary config overrides (never persisted;
+    // ClearTemporary restores the user's values). With no follow goal and AllowActions off, the AI
+    // produces no GoalSingleTarget / ForcedMovement, while NavigationDecision.Build still applies
+    // AvoidForbiddenZone when the player stands inside a forbidden zone.
+    private readonly ICallGateSubscriber<string, string, string, bool>? _setTemporary;
+    private readonly ICallGateSubscriber<string, int>? _clearTemporary;
+    private const string AiHoldOwner = "Relicable";
+    private static readonly (string Path, string Value)[] AiIsolationOverrides =
+    [
+        ("ai.AllowActions", "false"),
+        ("ai.FollowSlot", "0"),
+        ("ai.FollowTarget", "false"),
+        ("ai.FollowDuringCombat", "false"),
+        ("ai.FollowDuringActiveBossModule", "false"),
+        ("ai.FollowOutOfCombat", "false"),
+    ];
+    private bool _aiHeld;
+    private bool _holdWarned;
+
     // The preset name THIS control last activated, so Clear never deactivates a preset
     // the user picked by hand.
     private string _lastActivated = string.Empty;
@@ -57,7 +87,69 @@ internal sealed class BossModRebornPresetControl
         _setActive = TrySub(() => pi.GetIpcSubscriber<string, bool>("BossMod.Presets.SetActive"));
         _clearActive = TrySub(() => pi.GetIpcSubscriber<bool>("BossMod.Presets.ClearActive"));
         _getActive = TrySub(() => pi.GetIpcSubscriber<string?>("BossMod.Presets.GetActive"));
+        _setTemporary = TrySub(() => pi.GetIpcSubscriber<string, string, string, bool>("BossMod.Config.SetTemporary"));
+        _clearTemporary = TrySub(() => pi.GetIpcSubscriber<string, int>("BossMod.Config.ClearTemporary"));
         _preset = new EdgeTrigger<string>(Send);
+    }
+
+    // Pin BMR's auto-started AI so activating our preset cannot follow the hard target, move the
+    // character, or take over targeting. Applied every time we send SetActive (not latched): BMR
+    // reloading forgets temporary overrides, and sends only happen on preset transitions or the
+    // 2s reconcile anyway.
+    private void ApplyAiHold()
+    {
+        if (_setTemporary is not { HasFunction: true })
+        {
+            if (!_holdWarned)
+            {
+                _holdWarned = true;
+                Diagnostics.DebugLog.Warn(
+                    "BossMod Reborn: the Config.SetTemporary IPC is unavailable, so Relicable cannot hold " +
+                    "BMR's automovement while its preset is active; update BossMod Reborn (7.5.8.35+).");
+            }
+            return;
+        }
+        try
+        {
+            var ok = true;
+            foreach (var (path, value) in AiIsolationOverrides)
+                ok &= _setTemporary.InvokeFunc(AiHoldOwner, path, value);
+            _aiHeld = true;
+            if (ok)
+            {
+                if (!_holdWarned)
+                    Diagnostics.DebugLog.Verbose($"BMR {_label} preset -> AI held (no follow/target, no actions)");
+            }
+            else if (!_holdWarned)
+            {
+                _holdWarned = true;
+                Diagnostics.DebugLog.Warn(
+                    $"BossMod Reborn: Config.SetTemporary failed for part of the {_label} preset AI hold.");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!_holdWarned)
+            {
+                _holdWarned = true;
+                Diagnostics.DebugLog.Warn($"BossMod Reborn: AI hold failed: {ex.Message}");
+            }
+        }
+    }
+
+    // Restore whatever the user's BMR config had before ApplyAiHold (overrides are per-owner and
+    // never persisted; ClearTemporary drops every override this owner set).
+    private void ReleaseAiHold()
+    {
+        if (!_aiHeld)
+            return;
+        _aiHeld = false;
+        try
+        {
+            _clearTemporary?.InvokeFunc(AiHoldOwner);
+            Diagnostics.DebugLog.Verbose($"BMR {_label} preset -> AI hold released");
+        }
+        catch { /* unavailable */ }
     }
 
     // SetActive is a Func, so probe HasFunction.
@@ -117,8 +209,7 @@ internal sealed class BossModRebornPresetControl
             Diagnostics.DebugLog.Info(
                 $"BMR {_label} preset '{presetName}' keeps being cleared by BossMod Reborn; Relicable is " +
                 "re-applying it. That is BMR's own ClearPresetOnCombatEnd / ClearPresetOnDeath setting, or " +
-                "its AI loop (which reassigns the active preset every frame -- turn it off with /bmrai off). " +
-                "This is a note, not an error.");
+                "another plugin reassigning the active preset. This is a note, not an error.");
     }
 
     // Clear whatever we activated.
@@ -139,15 +230,16 @@ internal sealed class BossModRebornPresetControl
         if (string.IsNullOrEmpty(presetName))
         {
             if (_clearActive is not { HasFunction: true })
+            {
+                ReleaseAiHold();
                 return;
+            }
             try
             {
                 // Only clear a preset WE activated: one the user switched to by hand mid-run
                 // must survive. BMR's GetActive returns the active preset's name, or null when
                 // none is active (nothing to clear) -- either way, only ClearActive when the
-                // active preset is the one this control set. When the gate is missing (an older
-                // BMR build) fall back to the old unconditional clear rather than leaving our
-                // preset stuck on.
+                // active preset is the one this control set.
                 if (_getActive is { HasFunction: true })
                 {
                     var active = TryGetActive();
@@ -156,19 +248,22 @@ internal sealed class BossModRebornPresetControl
                         Diagnostics.DebugLog.Verbose(
                             $"BMR {_label} preset -> clear skipped (active '{active ?? "none"}' was not set by Relicable)");
                         _lastActivated = string.Empty;
+                        ReleaseAiHold();
                         return;
                     }
                 }
                 _clearActive.InvokeFunc();
                 _lastActivated = string.Empty;
+                ReleaseAiHold();
                 Diagnostics.DebugLog.Verbose($"BMR {_label} preset -> cleared");
             }
-            catch { /* unavailable */ }
+            catch { ReleaseAiHold(); }
             return;
         }
 
         if (_setActive is not { HasFunction: true })
             return;
+        ApplyAiHold();
         try
         {
             var ok = _setActive.InvokeFunc(presetName);
@@ -182,13 +277,14 @@ internal sealed class BossModRebornPresetControl
             {
                 // Latch the rejection so Reconcile stops re-sending a name BMR does not have.
                 _rejected = presetName;
+                ReleaseAiHold();
                 Diagnostics.DebugLog.Warn(
                     $"BossMod Reborn -> SetActive('{presetName}') returned false: no preset by that name " +
                     $"exists. Create a preset with this exact name (the {_label} preset in Relicable config) " +
                     "or clear the setting; BossMod Reborn is not engaged until the name matches.");
             }
         }
-        catch { /* unavailable */ }
+        catch { ReleaseAiHold(); }
     }
 
     // The active preset's name, or null when none is active (or the read fails).

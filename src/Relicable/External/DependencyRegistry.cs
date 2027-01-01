@@ -145,9 +145,15 @@ public sealed class DependencyRegistry
             // Optional: enumerates retainers and can be suppressed while Relicable
             // drives the bell. Required only for the Novus auto-withdraw convenience;
             // the relic line does not need it, so it is not a start blocker.
-            Build("AutoRetainer（可选）", required: false, gateLive: _autoRetainer.Available,
+            Build("AutoRetainer", required: false, gateLive: _autoRetainer.Available,
                 "https://github.com/PunishXIV/AutoRetainer", PunishRepo,
                 "AutoRetainer"),
+
+            // Optional: Navex is the navigation engine Relicable drives directly when its
+            // MoveExecutor IPC is live (vnavmesh compatibility is still used otherwise).
+            Build("Navex", required: false, gateLive: _nav.NavexAvailable,
+                "https://github.com/AtmoOmen/Navex", "https://plugins.atmoomen.top/pluginmaster.json",
+                "Navex"),
         };
     }
 

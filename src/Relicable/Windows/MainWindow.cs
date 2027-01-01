@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Windowing;
@@ -29,6 +29,7 @@ public sealed class MainWindow : Window
     private readonly Action _openNovus;
     private readonly Action _openBraves;
     private readonly Action _openQuestmap;
+    private readonly Action _openProgress;
     private readonly Action _saveConfig;
     private readonly Action _openConfig;
     private string _startError = string.Empty;
@@ -41,7 +42,8 @@ public sealed class MainWindow : Window
     public MainWindow(
         RelicController controller, Configuration config, NavmeshIpc navmesh,
         ArtisanCraftingList artisanLists,
-        Action openNovus, Action openBraves, Action openQuestmap, Action saveConfig, Action openConfig)
+        Action openNovus, Action openBraves, Action openQuestmap, Action openProgress,
+        Action saveConfig, Action openConfig)
         : base("Relicable")
     {
         _controller = controller;
@@ -51,6 +53,7 @@ public sealed class MainWindow : Window
         _openNovus = openNovus;
         _openBraves = openBraves;
         _openQuestmap = openQuestmap;
+        _openProgress = openProgress;
         _saveConfig = saveConfig;
         _openConfig = openConfig;
     }
@@ -111,6 +114,20 @@ public sealed class MainWindow : Window
         // per-stage breakdown is /relic quests. See ZodiacQuestState.
         ImGui.Text($"进度：{ZodiacQuestState.CurrentPositionLine()}");
 
+        // Alert immediately if the active job's real relic weapon is parked in SaddleBag / Retainer /
+        // Glamour Dresser / Armoire while nothing is held on-person.
+        var activeRelicJob = BaseRelicState.ActiveRelicJob();
+        if (activeRelicJob != RelicJob.None && GameState.HighestHeldRelicStage(activeRelicJob) == RelicStage.None)
+        {
+            var snap = Data.ZodiacProgressTracker.GetSnapshot();
+            var jobRow = System.Linq.Enumerable.FirstOrDefault(snap.Jobs, j => j.Job == activeRelicJob);
+            if (jobRow is { ActiveWeaponIsOffPerson: true, ActiveWeaponLocations.Length: > 0 })
+            {
+                Ui.Wrapped(Yellow,
+                    $"提示：【{jobRow.JobName}】的「{jobRow.ActiveWeaponName}」当前存放在：{jobRow.ActiveWeaponLocations}（请取出后再继续自动化）。");
+            }
+        }
+
         // Atma stage delegated to CBT's Fate Tool Kit (Configuration.AtmaBackend): show the
         // driver's live status/guidance (farming progress; at 12/12 the delegation ends and the
         // engine's own atma-upgrade objective takes over the Jalzahn enhancement).
@@ -123,6 +140,11 @@ public sealed class MainWindow : Window
         var atmaZone = _controller.AtmaZoneProgress;
         if (!string.IsNullOrEmpty(atmaZone))
             ImGui.TextWrapped(atmaZone);
+
+        // Cross-world book FATE scanning: shows the active hop or the countdown before hopping.
+        var worldHopStatus = _controller.WorldHopStatus;
+        if (!string.IsNullOrEmpty(worldHopStatus))
+            ImGui.TextWrapped(worldHopStatus);
 
         // Aggro backstop: it takes the tick away from the running step to fight something that
         // aggroed, so say so rather than leaving the run looking stalled. Also carries its "this
@@ -186,7 +208,8 @@ public sealed class MainWindow : Window
             // clicking flags him, teleports to Fallgourd Float, and flies there.
             var isJalzahnUpgrade = obj.Completion.Kind is CompletionKind.AtmaUpgraded
                 or CompletionKind.AnimusUpgraded or CompletionKind.NovusUpgraded
-                or CompletionKind.NexusSoulglazed or CompletionKind.NexusUpgraded;
+                or CompletionKind.NexusSoulglazed or CompletionKind.NexusUpgraded
+                or CompletionKind.BravesUpgraded or CompletionKind.ZetaUpgraded;
             // Any other objective that carries a zone AND an authored world spot (today only the
             // base-relic beastmen hunt): clicking drops the in-game map flag there and travels to
             // it -- the same flag + teleport + fly the Jalzahn line uses. Null (no zone or no
@@ -529,6 +552,11 @@ public sealed class MainWindow : Window
         if (_config.StageMode == StageSelectionMode.Auto && BaseRelicState.ShouldWorkBaseRelic())
             Ui.Wrapped(Grey, "当前处于初始古武阶段：进行 复苏的上古武器。下方的任务地图会显示前置条件、任务环节与材料。");
 
+        // Full ARR relic/zodiac progress matrix + full-container item location window (always reachable).
+        if (ImGui.Button("打开总进度与道具存放"))
+            _openProgress();
+        Ui.Tooltip("查看 10 职业 × 8 阶段古武/黄道总进度、首把/重复阶段任务状态，以及背包/兵装库/鞍囊/雇员/投影台/收藏柜中的道具存放地点（/relic progress）。");
+
         // The base-relic questmap (A Relic Reborn): prerequisites, the ten parts, and materials,
         // all live-verified. Relevant before/while doing the base relic (equipped stage None or
         // Relic), the same one-stage-ahead pattern the Novus/Braves buttons use.
@@ -632,7 +660,7 @@ public sealed class MainWindow : Window
         ImGui.ProgressBar(System.Math.Clamp((float)shown / max, 0f, 1f), new Vector2(-1, 0), $"{shown} / {max}");
         if (charged)
         {
-            Ui.Wrapped(Green, "12 个已全部充能：卸下古武，在 加尔赞（林场水车，黑衣森林北部林区）处选择「黄道武器觉醒」。");
+            Ui.Wrapped(Green, "12 个圣魂已全部充能：按「开始」可自动前往加尔赞（林场水车）选择「让“黄道武器”觉醒」。");
         }
         else
         {
@@ -810,10 +838,8 @@ public sealed class MainWindow : Window
                 break;
             case CompletionKind.NexusSoulglazed:
                 ImGui.TextColored(Grey,
-                    "在 加尔赞（林场水车）接取/推进「注入武器的灵魂」并完成绝灵化" +
-                    "（选择「将“上古武器·新星”绝灵化」，重复武器可直接选；骑士剑盾都要），" +
-                    "然后 /relic start 开始刷光。");
-                ImGui.TextColored(Yellow, "等待手动完成；Start 后再进入光之力刷取。");
+                    "在 加尔赞（林场水车）自动处理「注入武器的灵魂」与「将“上古武器·新星”绝灵化」（骑士会自动处理剑与盾）。");
+                Done(Steps.NexusSoulglazeGate.IsComplete());
                 break;
             case CompletionKind.NexusUpgraded:
                 ImGui.TextColored(Grey,
@@ -821,9 +847,27 @@ public sealed class MainWindow : Window
                 Done(GameState.HeldRelicPieceCount(RelicStage.Nexus) >=
                      (BaseRelic.BaseRelicState.ActiveRelicJob() == Model.RelicJob.Paladin ? 2 : 1));
                 break;
+            case CompletionKind.StageQuestDone:
+                ImGui.TextColored(Grey, $"自动推进一次性阶段任务（ID {c.QuestId}）。");
+                Done(c.QuestId != 0
+                     && (GameState.IsQuestComplete(c.QuestId)
+                         || (c.StopAtSequence > 0 && GameState.QuestSequence(c.QuestId) >= c.StopAtSequence)));
+                break;
+            case CompletionKind.BravesUpgraded:
+                ImGui.TextColored(Grey,
+                    "在 加尔赞（林场水车）选择「再铸“黄道武器”」：4 项材料任务奖励 + 已卸下的镇魂武器。");
+                Done(GameState.HeldRelicPieceCount(RelicStage.Braves) >=
+                     (BaseRelic.BaseRelicState.ActiveRelicJob() == Model.RelicJob.Paladin ? 2 : 1));
+                break;
+            case CompletionKind.ZetaUpgraded:
+                ImGui.TextColored(Grey,
+                    "在 加尔赞（林场水车）选择「让“黄道武器”觉醒」：12 个满充能圣魂 + 已卸下的黄道武器。");
+                Done(GameState.HeldRelicPieceCount(RelicStage.Zeta) >=
+                     (BaseRelic.BaseRelicState.ActiveRelicJob() == Model.RelicJob.Paladin ? 2 : 1));
+                break;
             case CompletionKind.MahatmaGauge:
                 if (GameState.IsZetaFarmComplete())
-                    ImGui.TextColored(Grey, "12 个圣魂已全部充能；请自行在 加尔赞 处完成（需卸下古武）。");
+                    ImGui.TextColored(Grey, "12 个圣魂已全部充能；即将前往 加尔赞 完成本我觉醒。");
                 else if (GameState.TryGetMahatma(out var doneMahatma, out _, out _))
                     ImGui.TextColored(Grey, $"正在为圣魂充能（{doneMahatma}/{GameState.MahatmaCount}）；在 雷蒙 处附加，通过 AutoDuty 刷取。");
                 else

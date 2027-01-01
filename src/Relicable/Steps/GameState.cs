@@ -165,7 +165,9 @@ public static unsafe class GameState
         addon->SearchTextInput->SetText(itemName);
         addon->SearchText.SetString(itemName);
         addon->SearchText2.SetString(itemName);
-        addon->RunSearch(false);
+        // ignoreFilters: true so leftover category/level/job filters on the Market Board never
+        // hide searched materia, class weapons, or Braves crafting materials.
+        addon->RunSearch(true);
         return true;
     }
 
@@ -573,6 +575,8 @@ public static unsafe class GameState
     // and final Zeta weapons use their own verified id tables (their names are not "<base>
     // <tier>", so a name build cannot find them); Atma, Animus, and Nexus are "<base> <tier>"
     // and resolve by item name via RelicWeaponStages, so no further numeric ids are hardcoded.
+    public static RelicStage StageOfItem(uint itemId) => StageOfEquippedItem(itemId);
+
     private static RelicStage StageOfEquippedItem(uint itemId)
     {
         if (itemId == 0)
@@ -656,7 +660,8 @@ public static unsafe class GameState
         if (im == null)
             return 0;
 
-        var seen = new System.Collections.Generic.HashSet<uint>();
+        var seenJobs = new System.Collections.Generic.HashSet<RelicJob>();
+        var seenUnknown = new System.Collections.Generic.HashSet<uint>();
         foreach (var bag in ZenithSearchContainers)
         {
             var c = im->GetInventoryContainer(bag);
@@ -669,10 +674,16 @@ public static unsafe class GameState
                 if (s == null || s->ItemId == 0)
                     continue;
                 if ((int)StageOfEquippedItem(s->ItemId) >= (int)stage)
-                    seen.Add(s->ItemId);
+                {
+                    var job = RelicWeaponStages.JobOf(s->ItemId);
+                    if (job != RelicJob.None)
+                        seenJobs.Add(job);
+                    else
+                        seenUnknown.Add(s->ItemId);
+                }
             }
         }
-        return seen.Count;
+        return seenJobs.Count + seenUnknown.Count;
     }
 
     // ---- Relic auto-equip (best-effort; ensures the relic is on before a duty) ----
@@ -936,13 +947,36 @@ public static unsafe class GameState
     // 当前职业已持有的魂灵（Animus）件数，按 item id 去重。骑士是剑 + 盾两件，其它职业一件。
     // 控制器和 AnimusUpgradeExecutor 必须用同一个判定，否则会出现"执行器认为完成、控制器认为
     // 未完成"的死循环（0:46 那次日志每 18ms 重选一次就是它）。
+    // True when the currently active relic job holds any bare (finished, pre-Zenith) base relic
+    // across hands, armoury, bags, or off-person storage (saddlebag / retainers / glamour dresser /
+    // armoire via ItemStorageScanner) so ZenithTraded never prematurely reads complete when a bare
+    // piece (e.g. Paladin shield) is parked off-person.
+    public static bool ActiveJobHasBareBaseRelic()
+    {
+        var job = BaseRelicState.ActiveRelicJob();
+        if (job == RelicJob.None)
+            return false;
+        if (FindHeldRelics(
+                id => RelicWeaponStages.IsBareBaseRelic(id) && RelicWeaponStages.JobOf(id) == job,
+                includeEquipped: true).Count > 0)
+            return true;
+
+        var bareIds = RelicWeaponStages.BareBaseRelicIdsFor(job);
+        if (bareIds.Count == 0)
+            return false;
+        foreach (var summary in ItemStorageScanner.ScanItems(bareIds).Values)
+            if (summary.HasAny)
+                return true;
+        return false;
+    }
+
     public static int HeldRelicPieceCount(RelicStage stage)
     {
         var job = BaseRelicState.ActiveRelicJob();
         if (job == RelicJob.None)
             return 0;
         return FindHeldRelics(
-                id => RelicWeaponStages.StageOf(id) == stage && RelicWeaponStages.JobOf(id) == job,
+                id => StageOfEquippedItem(id) == stage && RelicWeaponStages.JobOf(id) == job,
                 includeEquipped: true)
             .Select(p => p.ItemId)
             .Distinct()
@@ -1340,7 +1374,7 @@ public static unsafe class GameState
             for (ushort i = 0; i < c->Size; i++)
             {
                 var s = c->GetInventorySlot(i);
-                if (s == null || s->ItemId == 0)
+                if (s == null || s->ItemId != 0)
                     continue;
                 // a6:true also sends the unequip to the server. The default local-only move made
                 // the off hand look empty while the server kept the shield on, so the NPC still

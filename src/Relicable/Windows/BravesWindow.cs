@@ -37,6 +37,7 @@ public sealed class BravesWindow : Window
     // was pure per-frame churn. Recomputed when prices land or on a short throttle
     // (inventory can change any time, so it still refreshes near-live).
     private BravesPlan? _plan;
+    private Dictionary<uint, ItemStorageSummary> _storage = new();
     private long _lastComputeTicks;
     private DateTime _planPriceStamp = DateTime.MinValue;
     private const long RecomputeMs = 500;
@@ -197,6 +198,10 @@ public sealed class BravesWindow : Window
 
         if (ImGui.Button("刷新价格"))
             _planner.EnsurePrices(force: true);
+        ImGui.SameLine();
+        if (ImGui.Button("市场交易板（海都）##bravesmb"))
+            LocationNavigator.GoWorld(ClassWeaponSteps.MarketBoardTerritory, ClassWeaponSteps.MarketBoardWorld);
+        Ui.Tooltip("传送至利姆萨·罗敏萨下层甲板并直接走向市场交易板（打开市场后点击下方物品名即可一键搜索）。");
     }
 
     private void DrawPriceStatus()
@@ -298,7 +303,7 @@ public sealed class BravesWindow : Window
 
             ImGui.TableNextColumn();
             DrawItemName(line, string.Empty,
-                $"用于「{line.Material.Quest}」。制作（分解 {line.Material.DesynthFrom} 获取材料）或在交易板购买 HQ。点击复制名称。");
+                $"用于「{line.Material.Quest}」。制作（分解 {line.Material.DesynthFrom} 获取材料）或在交易板购买 HQ。点击在市场交易板搜索（未打开则复制名称）。");
 
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(line.Need.ToString());
@@ -349,8 +354,8 @@ public sealed class BravesWindow : Window
             whenDisabled: true);
     }
 
-    // The "Retainer" cell: what the last bell scan saw on retainers. A snapshot, so 0 means
-    // "not seen", not "definitely none" -- the fetch still checks every retainer.
+    // The "Retainer" cell: combines the live ItemFinderModule cache (exact named retainers +
+    // saddlebag without visiting the bell) with the last bell scan.
     private void DrawRetainerCount(BravesLine line)
     {
         if (line.ItemId == 0)
@@ -358,11 +363,19 @@ public sealed class BravesWindow : Window
             ImGui.TextDisabled("-");
             return;
         }
-        ImGui.TextColored(line.OnRetainers > 0 ? Green : Grey, line.OnRetainers.ToString());
-        Ui.Tooltip(line.OnRetainers > 0
-            ? $"上次扫描时你的雇员处有 {line.OnRetainers} 个。点击「取回」放入背包。"
-            : "尚无雇员扫描记录到该物品。在召唤铃处把每个雇员各打开一次（或让 " +
-              "AutoRetainer 运行）以记录其持有内容。");
+        _storage.TryGetValue(line.ItemId, out var sum);
+        var finderRet = sum?.CountIn(StorageBucket.Retainer) ?? 0;
+        var finderSaddle = sum?.CountIn(StorageBucket.SaddleBag) ?? 0;
+        var shown = Math.Max(line.OnRetainers, finderRet);
+        var label = finderSaddle > 0 ? $"{shown}(+{finderSaddle}鞍)" : shown.ToString();
+        ImGui.TextColored(shown > 0 || finderSaddle > 0 ? Green : Grey, label);
+
+        var offLocs = sum?.FormatOffPersonLocations() ?? string.Empty;
+        Ui.Tooltip(offLocs.Length > 0
+            ? $"存放位置：{offLocs}。\n雇员物品可点击「取回」放入背包；陆行鸟鞍囊物品需手动取出。"
+            : line.OnRetainers > 0
+                ? $"上次扫描时你的雇员处有 {line.OnRetainers} 个。点击「取回」放入背包。"
+                : "在雇员与陆行鸟鞍囊缓存中均未发现该物品。若刚存放过，请在召唤铃打开雇员或刷新缓存。");
     }
 
     private void DrawCraftButton(BravesLine line)
@@ -437,7 +450,7 @@ public sealed class BravesWindow : Window
 
             ImGui.TableNextColumn();
             DrawItemName(line, line.Material.Quantity > 1 ? $" x{line.Material.Quantity}" : string.Empty,
-                "点击将物品名复制到剪贴板。");
+                "点击在已打开的市场交易板搜索；未打开时将物品名复制到剪贴板。");
 
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(line.Need.ToString());
@@ -500,13 +513,16 @@ public sealed class BravesWindow : Window
         ImGui.TextUnformatted(m.Where);
     }
 
-    // The Item cell: shows the exact in-game item name (canonical case) and copies it to the
-    // clipboard on click (handy for the market board search). Quantity suffix and tooltip vary.
+    // The Item cell: searches an open market board for the exact in-game name, falling back to
+    // copying it to the clipboard when no board is open.
     private static void DrawItemName(BravesLine line, string quantitySuffix, string tooltip)
     {
         var name = DisplayName(line);
         if (ImGui.Selectable($"{name}{quantitySuffix}##copy{line.Material.ItemName}"))
-            ImGui.SetClipboardText(name);
+        {
+            if (!GameState.TrySearchMarketBoard(name))
+                ImGui.SetClipboardText(name);
+        }
         if (tooltip.Length > 0)
             Ui.Tooltip(tooltip);
     }
@@ -540,6 +556,7 @@ public sealed class BravesWindow : Window
         if (_plan == null || priceChanged || now - _lastComputeTicks >= RecomputeMs)
         {
             _plan = _planner.ComputePlan();
+            _storage = ItemStorageScanner.ScanItems(BravesData.AllItemIds());
             _planPriceStamp = priceStamp;
             _lastComputeTicks = now;
         }

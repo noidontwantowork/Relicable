@@ -80,7 +80,7 @@ public sealed class BravesPlanner
     // MateriaPlanner.RegionNames (kept local so Braves does not depend on the Novus side).
     private static readonly Dictionary<uint, string> RegionNames = new()
     {
-        [1] = "Japan", [2] = "North-America", [3] = "Europe", [4] = "Oceania",
+        [1] = "Japan", [2] = "North-America", [3] = "Europe", [4] = "Oceania", [5] = "中国",
     };
 
     public BravesPlanner(Configuration config, UniversalisClient universalis)

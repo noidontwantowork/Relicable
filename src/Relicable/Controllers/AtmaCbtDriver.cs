@@ -50,7 +50,10 @@ public sealed class AtmaCbtDriver
             return false;
         if (ctx.Config.StageMode == StageSelectionMode.Manual && ctx.Config.ManualStage != RelicStage.Atma)
             return false;
-        if (BaseRelicState.EquippedNeedsZenith())
+        if (BaseRelicState.EquippedNeedsZenith() || GameState.ActiveJobHasBareBaseRelic())
+            return false;
+        // One-time Atma intro quest "寻找英雄的武器" (66971) must be complete before Atmas drop.
+        if (!GameState.IsQuestComplete(66971u))
             return false;
         // All 12 atmas held: the farm CBT covers is done, so the delegation ends here and the
         // engine's atma-upgrade objective performs the Zenith enhancement at Jalzahn.

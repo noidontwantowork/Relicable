@@ -5,14 +5,15 @@ using Lumina.Excel.Sheets;
 namespace Relicable.Data;
 
 // Converts the in-game map coordinates the wiki lists (and that the user supplies)
-// into world coordinates for navigation. This is the inverse of Dalamud's verified
+// into world coordinates for navigation. This is the exact inverse of Dalamud's verified
 // forward formula (Dalamud.Utility.MapUtil):
 //
-//   mapCoord = 0.02*offset + 2048/scale + 0.02*world + 1
+//   c        = scale / 100
+//   mapCoord = (41 / c) * ((world + offset) * c / 2048 + 0.5) + 1
 //
 // solved for world:
 //
-//   world = 50*(mapCoord - 1) - offset - 102400/scale
+//   world = (2048 / 41) * (mapCoord - 1) - offset - 102400 / scale
 //
 // Axis mapping (the game swaps Y and Z relative to the map display):
 //   map X      -> world X        (uses Map.OffsetX)
@@ -38,11 +39,27 @@ public static class MapCoords
         return new Vector3(worldX, worldY, worldZ);
     }
 
+    // Convert a territory's world position (X, Y, Z) to in-game map coordinates (X, Y) using the
+    // territory's own Map sheet SizeFactor/OffsetX/OffsetY (exact Dalamud.Utility.MapUtil formula).
+    public static (float MapX, float MapY) WorldToMap(uint territoryTypeId, Vector3 world)
+    {
+        var (scale, offX, offY) = ParamsFor(territoryTypeId);
+        return (ToMapAxis(world.X, scale, offX), ToMapAxis(world.Z, scale, offY));
+    }
+
+    private static float ToMapAxis(float worldCoord, uint scale, int offset)
+    {
+        if (scale == 0)
+            scale = 100;
+        var c = scale / 100f;
+        return (41f / c) * ((worldCoord + offset) * c / 2048f + 0.5f) + 1f;
+    }
+
     private static float InvertXZ(float mapCoord, uint scale, int offset)
     {
         if (scale == 0)
             scale = 100;
-        return 50f * (mapCoord - 1f) - offset - 102400f / scale;
+        return (2048f / 41f) * (mapCoord - 1f) - offset - 102400f / scale;
     }
 
     // SizeFactor / OffsetX / OffsetY for a territory's map, cached. Defaults to

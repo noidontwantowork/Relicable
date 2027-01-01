@@ -88,7 +88,7 @@ public static class QuestPathLoader
             var steps = new List<StepData>();
             foreach (var s in seq.Steps)
             {
-                var mapped = MapStep(s);
+                var mapped = MapStep(s, job, seq.Sequence);
                 if (mapped == null)
                     continue;
                 // Auto-teleport to the step's zone first, so a step in another territory is
@@ -155,7 +155,7 @@ public static class QuestPathLoader
 
     // Map a quest-path step's InteractionType onto an engine StepData. Unhandled types
     // are skipped with a log so a path with an exotic step still loads the rest.
-    private static StepData? MapStep(QuestPathStep s)
+    private static StepData? MapStep(QuestPathStep s, RelicJob job, int seq)
     {
         var pos = s.Position?.ToVector3();
         switch (s.InteractionType)
@@ -175,9 +175,17 @@ public static class QuestPathLoader
                 // always a real NPC (Gerolt), so those stay put regardless of id.
                 if (s.InteractionType == "Interact" && IsWorldObject(s))
                     return WorldObjectStep(s, pos);
-                // Quest accept / turn-in / talk: navigate to the NPC and let TextAdvance
-                // carry the dialogue. Position streams the NPC in before targeting it.
-                return new StepData { Type = StepType.InteractNpc, NpcDataId = s.DataId, Position = pos };
+                // Quest accept / turn-in / talk: navigate to the NPC and drive the quest menu
+                // and Request hand-over windows directly.
+                return new StepData
+                {
+                    Type = StepType.InteractNpc,
+                    NpcDataId = s.DataId,
+                    Position = pos,
+                    QuestId = BaseRelicData.QuestIdFor(job),
+                    QuestName = BaseRelicData.RelicQuestNameFor(job),
+                    AdvancesQuestFromSequence = s.InteractionType is "Interact" or "CompleteQuest" && seq > 0 ? seq : 0,
+                };
 
             case "Combat":
                 return new StepData

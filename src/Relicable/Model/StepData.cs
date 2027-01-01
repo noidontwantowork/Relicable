@@ -94,6 +94,22 @@ public sealed class StepData
     // Interaction
     public uint NpcDataId { get; set; }
 
+    // StageQuest / InteractNpc: quest id and localized quest title to match in SelectIconString /
+    // SelectString when an NPC offers multiple quests or services (Gerolt, Jalzahn, Rowena, etc.).
+    public uint QuestId { get; set; }
+    public string QuestName { get; set; } = string.Empty;
+
+    // StageQuest: optional sequence target to stop at instead of waiting for full quest completion
+    // (e.g. 67000 新星璀璨 parks at sequence 255 while the Sphere Scroll is infused). 0 = complete.
+    public int StopAtSequence { get; set; }
+
+    // StageQuest: optional relic stage whose equipped weapon(s) must be unequipped and moved into
+    // bags before talking to the turn-in NPC (e.g. Nexus weapons for 65897 大器晚成).
+    public RelicStage UnequipStage { get; set; } = RelicStage.None;
+
+    // InteractNpc / BravesReport / StageQuest: prefer HQ when ContextMenu lists both NQ and HQ stacks.
+    public bool PreferHq { get; set; }
+
     // AcceptBravesQuest: which Braves stage quest THIS stop accepts. Carried per step, not per
     // objective, because the accept trip takes every quest that is available in one sweep -- three of
     // the four material quests stand within a few yalms of each other in Revenant's Toll, and one

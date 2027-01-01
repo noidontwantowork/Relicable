@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using ECommons.Automation.UIInput;
 using ECommons.UIHelpers.AddonMasterImplementations;
-using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using static ECommons.GenericHelpers;
@@ -59,6 +58,46 @@ internal static unsafe class DialogueMenu
         return string.Empty;
     }
 
+    // Click "OK" on a SelectOk notice dialog if visible. Returns true when clicked.
+    public static bool ConfirmOk()
+    {
+        if (TryGetAddonMaster<AddonMaster.SelectOk>("SelectOk", out var master) && master.IsAddonReady)
+        {
+            master.Ok();
+            return true;
+        }
+        var addon = GetVisible("SelectOk");
+        if (addon == null)
+            return false;
+        var values = stackalloc AtkValue[1];
+        values[0].Type = AtkValueType.Int;
+        values[0].Int = 0;
+        addon->FireCallback(1, values, true);
+        return true;
+    }
+
+    // Click "Accept" on a JournalAccept quest offer window if visible & ready.
+    public static bool AcceptQuest()
+    {
+        if (TryGetAddonMaster<AddonMaster.JournalAccept>("JournalAccept", out var accept) && accept.IsAddonReady)
+        {
+            accept.Accept();
+            return true;
+        }
+        return false;
+    }
+
+    // Click "Decline" on an unsolicited JournalAccept quest offer window if visible & ready.
+    public static bool DeclineQuest()
+    {
+        if (TryGetAddonMaster<AddonMaster.JournalAccept>("JournalAccept", out var accept) && accept.IsAddonReady)
+        {
+            accept.Decline();
+            return true;
+        }
+        return false;
+    }
+
     // Press "Complete" on the JournalResult window (the quest-completion prompt with 完成 / 取消).
     //
     // In the CN client a normal-item turn-in (the quenching oil, the unfinished relic, a material)
@@ -105,6 +144,36 @@ internal static unsafe class DialogueMenu
         return true;
     }
 
+    // Click "Complete" on a JournalResult quest completion window if visible & ready.
+    public static bool CompleteQuest()
+    {
+        if (TryGetAddonMaster<AddonMaster.JournalResult>("JournalResult", out var jr) && jr.IsAddonReady)
+        {
+            jr.Complete();
+            return true;
+        }
+        return false;
+    }
+
+    // Fold full-width / half-width CN punctuation so quest titles and menu options match
+    // regardless of whether the source used （） or (), “” or "", ： or :.
+    public static string NormalizeText(string? s)
+        => (s ?? string.Empty).Trim()
+            .Replace('\u2019', '\'').Replace('\u2018', '\'')
+            .Replace('\u201C', '"').Replace('\u201D', '"')
+            .Replace('（', '(').Replace('）', ')')
+            .Replace('：', ':')
+            .Replace(" (", "(").Replace("( ", "(")
+            .Replace(") ", ")");
+
+    public static bool ContainsNormalized(string? haystack, string? needle)
+    {
+        var n = NormalizeText(needle);
+        if (string.IsNullOrEmpty(n))
+            return false;
+        return NormalizeText(haystack).Contains(n, StringComparison.OrdinalIgnoreCase);
+    }
+
     // Click "Hand Over" on the quest item-delivery window (the "Request" addon), the window a quest
     // turn-in opens to take items off you. TextAdvance carries the surrounding dialogue but does not
     // press this button, so before 1.5.8.9 the window simply sat there: the conversation ended, the
@@ -122,16 +191,7 @@ internal static unsafe class DialogueMenu
     {
         var addon = GetVisible("Request");
         if (addon == null)
-        {
-            var jr = IsOpen("JournalResult");
-            var ss = IsOpen("SelectString");
-            var yn = IsOpen("SelectYesno");
-            var inv = IsOpen("Inventory");
-            if (jr || ss || yn || inv)
-                Diagnostics.DebugLog.Warn(
-                    $"[rel diag] HandOver: no Request addon; jr={jr} ss={ss} yn={yn} inv={inv}");
             return false;
-        }
 
         // CN client: GetComponentButtonById(14) can resolve to a component whose OwnerNode is still
         // null (its IsEnabled then NREs), so the typed AddonRequest field is used instead -- it points
@@ -163,17 +223,28 @@ internal static unsafe class DialogueMenu
     // hand-over itself is not the Request window on this client: the Request flashes up, then the
     // real confirmation is a SelectString, and leaving it unanswered is what let the window "flash
     // past" with the item still in the bags and the quest parked on the same sequence. Only fires
-    // when the open list is exactly that two-entry sheet, so levetes and job pickers are untouched.
+    // when the open list is exactly that two-entry sheet, so leve lists and job pickers are untouched.
     public static bool ConfirmSelectStringYes()
     {
         var addon = GetVisible("SelectString");
-        if (addon == null)
+        if (addon == null || !IsYesNoConfirmOpen())
             return false;
+        // Prefer AddonMaster's entry index (it resolves a label back to the real callback index);
+        // fall back to firing index 0, which is "是" on that two-entry sheet.
+        if (SelectByTextSafe("SelectString", "是"))
+            return true;
+        FireSelect(addon, 0);
+        return true;
+    }
 
-        // Read the raw string AtkValues (prompt included) rather than AddonMaster's Entries: on this
-        // client the AddonMaster view can be empty while the sheet is already up, which made the old
-        // Count==2 check silently bail and the "是, 否" prompt time out. A membership test on the raw
-        // labels is enough to recognise the sheet; anything else (leve lists, job pickers) is left alone.
+    // True when the open SelectString is the CN two-entry "是, 否" confirmation sheet. Read the raw
+    // string AtkValues (prompt included) rather than AddonMaster's Entries: on this client the
+    // AddonMaster view can be empty while the sheet is already up, which made the old Count==2 check
+    // silently bail and the prompt time out. Exact membership keeps leve lists and job pickers out.
+    public static bool IsYesNoConfirmOpen()
+    {
+        if (GetVisible("SelectString") == null)
+            return false;
         var labels = ListEntries("SelectString");
         var hasYes = false;
         var hasNo = false;
@@ -184,15 +255,7 @@ internal static unsafe class DialogueMenu
             else if (label == "否")
                 hasNo = true;
         }
-        if (!hasYes || !hasNo)
-            return false;
-
-        // Prefer AddonMaster's entry index (it resolves a label back to the real callback index);
-        // fall back to firing index 0, which is "是" on that two-entry sheet.
-        if (SelectByTextSafe("SelectString", "是"))
-            return true;
-        FireSelect(addon, 0);
-        return true;
+        return hasYes && hasNo;
     }
 
     // Select the entry at zero-based index. Returns false if the addon is not
@@ -237,7 +300,7 @@ internal static unsafe class DialogueMenu
             var label = value.String.ToString();
             if (!string.IsNullOrEmpty(label))
             {
-                if (label.Contains(needle, System.StringComparison.OrdinalIgnoreCase))
+                if (ContainsNormalized(label, needle))
                 {
                     FireSelect(addon, ordinal);
                     return true;
@@ -265,7 +328,7 @@ internal static unsafe class DialogueMenu
             && TryGetAddonMaster<AddonMaster.SelectString>("SelectString", out var s) && s.IsAddonReady)
         {
             foreach (var e in s.Entries)
-                if ((e.Text ?? string.Empty).Contains(needle, System.StringComparison.OrdinalIgnoreCase))
+                if (ContainsNormalized(e.Text, needle))
                 {
                     e.Select();
                     return true;
@@ -277,7 +340,7 @@ internal static unsafe class DialogueMenu
             && TryGetAddonMaster<AddonMaster.SelectIconString>("SelectIconString", out var ic) && ic.IsAddonReady)
         {
             foreach (var e in ic.Entries)
-                if ((e.Text ?? string.Empty).Contains(needle, System.StringComparison.OrdinalIgnoreCase))
+                if (ContainsNormalized(e.Text, needle))
                 {
                     e.Select();
                     return true;
@@ -397,7 +460,9 @@ internal static unsafe class DialogueMenu
     public static bool ClickTalkIfIdle()
     {
         if (IsOpen("SelectString") || IsOpen("SelectIconString") || IsOpen("SelectYesno")
-            || IsOpen("SelectOk") || IsOpen("Request") || IsOpen("RelicSphereUpgrade"))
+            || IsOpen("SelectOk") || IsOpen("Request") || IsOpen("RelicSphereUpgrade")
+            || IsOpen("ContextIconMenu") || IsOpen("ContextMenu")
+            || IsOpen("JournalAccept") || IsOpen("JournalResult"))
             return false;
         var addon = GetVisible("Talk");
         if (addon == null)
@@ -465,7 +530,8 @@ internal static unsafe class DialogueMenu
     {
         "SelectString", "SelectIconString", "SelectYesno", "SelectOk",
         "ShopExchangeCurrency", "ShopExchangeItem", "Shop", "InclusionShop",
-        "ShopCardDialog", "FreeShop", "Talk", "JournalResult", "Request",
+        "ShopCardDialog", "FreeShop", "Talk", "JournalAccept", "JournalResult",
+        "Request", "ContextIconMenu", "ContextMenu",
         // Jalzahn's enhancement preview (Animus -> Novus): a real button window, not a list. It
         // opens after the weapon is picked on SelectString and nothing else advances it.
         "RelicSphereUpgrade",

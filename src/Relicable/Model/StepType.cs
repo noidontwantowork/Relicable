@@ -76,4 +76,18 @@ public enum StepType
     // Paladin's Curtana and Holy Shield are two separate entries.
     // NOTE: like every member, this MUST be registered in Plugin.cs's executor list.
     ZenithTrade,
+
+    // Drive any one-time Zodiac stage unlock/intro/finisher quest (66241, 66971, 66972, 66998,
+    // 67000, 65742, 65892, 65897, 66096) by resolving the live sequence's NPC from Lumina.
+    // NOTE: like every member, this MUST be registered in Plugin.cs's executor list.
+    StageQuest,
+
+    // Repeat-weapon Nexus -> Zodiac Braves recreation at Jalzahn (再铸“黄道武器”, after 65897
+    // 大器晚成 has been completed once for the first weapon).
+    // NOTE: like every member, this MUST be registered in Plugin.cs's executor list.
+    BravesUpgrade,
+
+    // Braves -> Zeta final awakening at Jalzahn (让“黄道武器”觉醒) once all 12 Mahatma are charged.
+    // NOTE: like every member, this MUST be registered in Plugin.cs's executor list.
+    ZetaUpgrade,
 }

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Numerics;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Fates;
+using Lumina.Excel.Sheets;
 using Relicable.BaseRelic;
 using Relicable.Braves;
 using Relicable.Diagnostics;
@@ -38,9 +39,11 @@ public sealed class RelicController
     private int _consecutiveFailures;
     private const int MaxConsecutiveFailures = 3;
 
-    // Only redirect to a co-located book FATE when it has at least this long remaining, so there
-    // is time to reach and clear it (the user-facing "more than 3 minutes remaining").
-    private const long FateMinRemainingSeconds = 180;
+    // Only redirect to a co-located book FATE when it has more than the configured remaining time
+    // (Configuration.PreferCoLocatedFateMinMinutes, default 2 minutes), so there is time to reach
+    // and clear it. 0 means no limit.
+    private long CoLocatedFateMinRemainingSeconds()
+        => (long)Math.Clamp(_ctx.Config.PreferCoLocatedFateMinMinutes, 0, 15) * 60L;
 
     // AllStepsDone objectives have no game-memory completion flag, so once their
     // steps run we record them here (seeded from and written back to config so they
@@ -131,6 +134,58 @@ public sealed class RelicController
     // later passes each FATE gets the full configured wait. Kept a touch above the zone/FATE-table
     // load time so a FATE that IS up is not skipped while the table is still populating.
     private const int FirstPassFateCheckSeconds = 15;
+
+    // ---- World hop for book FATEs (Configuration.AutoWorldHopForBookFates) ----
+    // When the active book has ONLY FATE slots left, none is up on this world, and every remaining
+    // FATE has been checked once here, Lifestream is asked to move to another public world of the
+    // same data center. A shuffle-bag queue cycles through the DC's worlds without repeats; on
+    // arrival the controller re-selects and travels to the FATE spots to check again.
+    private const long WorldHopTimeoutMs = 180_000;
+    private const long WorldHopRetryMs = 6_000;
+    private const long WorldHopSettleMs = 1_500;
+    private const long WorldHopGroundTimeoutMs = 10_000;
+
+    private uint _checkedWorldId;
+    private readonly HashSet<string> _fatesCheckedOnWorld = new(StringComparer.Ordinal);
+    private readonly HashSet<uint> _worldHopVisitedInCycle = new();
+    private readonly Queue<(uint Id, string Name)> _worldHopQueue = new();
+    private int _worldHopTotalWorlds;
+    private uint _worldHopTargetId;
+    private string _worldHopTargetName = string.Empty;
+    private long _worldHopStartedAt;
+    private long _worldHopLastIssueAt;
+    private long _worldHopArrivedAt;
+    private long _worldHopGroundStartedAt;
+    private bool _worldHopIssued;
+    private bool _worldHopSawBusy;
+    private int _worldHopIssueRetries;
+    private ulong _worldHopDefendId;
+    private bool _worldHopScanActive;
+    private long _lastWorldHopScanCheckAt;
+    private string _activeWorldHopStatus = string.Empty;
+
+    // Status line for the main window: the active hop text, or a countdown while waiting in-zone
+    // during an active world-hop scan.
+    public string WorldHopStatus
+    {
+        get
+        {
+            if (_worldHopTargetId != 0 && _activeWorldHopStatus.Length > 0)
+                return _activeWorldHopStatus;
+            if (_state == State.RunStep && _worldHopScanActive && _ctx.Config.AutoWorldHopForBookFates
+                && _ctx.FateWaitElapsedMs > 0 && _ctx.FateWaitSeconds > 0)
+            {
+                var left = Math.Max(0, _ctx.FateWaitSeconds - _ctx.FateWaitElapsedMs / 1000);
+                var leftText = left >= 60 ? $"{left / 60}分{left % 60:00}秒" : $"{left}秒";
+                var visited = Math.Max(1, _worldHopVisitedInCycle.Count);
+                var cycle = _worldHopTotalWorlds > 1 ? $"（本轮已查 {visited}/{_worldHopTotalWorlds} 服）" : string.Empty;
+                var world = CurrentWorldName();
+                var worldText = world.Length > 0 ? $"「{world}」" : "本服";
+                return $"跨服巡查：{worldText}暂未刷新，{leftText} 后自动跨服{cycle}";
+            }
+            return string.Empty;
+        }
+    }
 
     private readonly Steps.Combat.DeathRecovery _death = new();
 
@@ -405,6 +460,16 @@ public sealed class RelicController
         _pathDone.Clear();
         _lastPathSeq = -1;
         _fateCheckedTick.Clear();
+        _checkedWorldId = CurrentWorldId();
+        _fatesCheckedOnWorld.Clear();
+        _worldHopVisitedInCycle.Clear();
+        _worldHopQueue.Clear();
+        _worldHopTotalWorlds = 0;
+        if (_checkedWorldId != 0)
+            _worldHopVisitedInCycle.Add(_checkedWorldId);
+        _worldHopScanActive = false;
+        _lastWorldHopScanCheckAt = 0;
+        ResetWorldHopState();
         _aggro.Reset();
         // A fresh Start re-earns the "加尔赞 declined this weapon" conclusion rather than inheriting
         // it: the user may have fixed whatever actually blocked the enhancement (a full inventory, a
@@ -463,6 +528,12 @@ public sealed class RelicController
         _ctx.AutoDuty.Stop();
         // A deliberate Stop must also halt a delegated CBT Atma grind (idempotent otherwise).
         _atmaCbt.EnsureStopped(_ctx);
+        // Cancel any in-flight cross-world hop and drop its state.
+        if (_worldHopTargetId != 0)
+            _ctx.Lifestream.Abort();
+        _ctx.FateWaitElapsedMs = 0;
+        _worldHopScanActive = false;
+        ResetWorldHopState();
         _aggro.Reset();
         _cbtConflict = false;
         _state = State.Stopped;
@@ -567,6 +638,14 @@ public sealed class RelicController
                 _ctx.StepStartTicks += tickDelta;
                 return;
             }
+        }
+
+        // Cross-world hop in progress: it owns the tick until arrival/timeout/skip, then returns to
+        // objective selection (which re-checks the FATEs on the new world).
+        if (_state is State.SelectStage or State.SelectObjective or State.RunStep && _worldHopTargetId != 0)
+        {
+            TickWorldHop();
+            return;
         }
 
         switch (_state)
@@ -674,7 +753,25 @@ public sealed class RelicController
             // exactly what the line hands you at the end, was invisible to it). Only consulted when
             // nothing is equipped, so a worn higher-tier weapon is never downgraded by a spare.
             if (completedStage == RelicStage.None)
-                completedStage = GameState.HighestHeldRelicStage();
+            {
+                var jobForStage = BaseRelicState.ActiveRelicJob();
+                completedStage = jobForStage != RelicJob.None
+                    ? GameState.HighestHeldRelicStage(jobForStage)
+                    : GameState.HighestHeldRelicStage();
+
+                // Before concluding this job has no relic (or restarting Stage 1), check full
+                // storage (SaddleBag / Retainers / Glamour Dresser / Armoire) via ItemFinderModule.
+                if (completedStage == RelicStage.None
+                    && jobForStage != RelicJob.None
+                    && !BaseRelicState.IsBaseRelicInProgress(jobForStage)
+                    && Data.ZodiacProgressTracker.FindParkedRelicForJob(jobForStage) is { } parked)
+                {
+                    StopWith($"检测到【{RelicJobs.DisplayName(jobForStage)}】的「{parked.WeaponName}」" +
+                             $"（{Data.ZodiacProgressTracker.TierDisplayName(parked.Tier)}）当前存放在：{parked.Locations}，" +
+                             "不在背包/兵装库/装备栏中。请先取出后再 /relic start（可在 /relic progress 查看全部道具存放位置）。");
+                    return;
+                }
+            }
             var advanced = completedStage == RelicStage.None
                 ? incomplete
                 : incomplete.Where(o => (int)o.Stage > (int)completedStage).ToList();
@@ -744,17 +841,36 @@ public sealed class RelicController
                                  "起始阶段的工作。请切换到你想推进古武的职业，然后 /relic start。");
                         return;
                     }
-                    // (b) The line is not unlocked, so "复苏的上古武器" cannot be accepted. Stop with
-                    //     guidance instead of talking to Gerolt with no quest to accept and idling.
+                    // (b) The line is not unlocked ("传说中的武器工匠" 66241). If the ARR MSQ finale
+                    //     "超越幻想，究极神兵" (70058) is complete, auto-run quest 66241 (Nedrick -> Gerolt)!
                     if (!BaseRelicState.RelicLineUnlocked())
                     {
-                        StopWith("无法开始这把古武：黄道任务线尚未解锁。请先完成 " +
-                                      "「传说中的武器工匠」（奈德里克·艾恩哈特，黄昏湾）以及 ARR " +
-                                      "终章「超越幻想，究极神兵」，然后装备该职业并 /relic start。");
-                        return;
+                        var msqId = BaseRelicCatalog.QuestId(BaseRelicData.MsqGateQuestName);
+                        if (msqId == 0)
+                            msqId = 70058u;
+                        if (GameState.IsQuestComplete(msqId))
+                        {
+                            DebugLog.Info("黄道任务线尚未解锁，自动执行前置任务「传说中的武器工匠」（66241）。");
+                            pool = new List<RelicObjective>
+                            {
+                                BuildStageQuestObjective(RelicStage.Relic, 66241u, BaseRelicData.UnlockQuestName),
+                            };
+                        }
+                        else
+                        {
+                            StopWith("无法开始这把古武：黄道任务线尚未解锁，且主线任务「超越幻想，究极神兵」尚未完成。" +
+                                          "请先完成主线终章，再 /relic start 自动接取「传说中的武器工匠」。");
+                            return;
+                        }
                     }
                 }
 
+                if (pool.Count == 1 && pool[0].Completion.Kind == CompletionKind.StageQuestDone)
+                {
+                    // Stage unlock quest 66241 selected above; skip the seq-0 pathStep lookup.
+                }
+                else
+                {
                 // 1) A quest-path (sequence-driven) step mapped for the CURRENT sequence
                 //    takes precedence -- the engine follows the game step by step.
                 var pathStep = _objectives.FirstOrDefault(o =>
@@ -879,6 +995,7 @@ public sealed class RelicController
                         return;
                     }
                     pool = genPool;
+                }
                 }
             }
             // The book branch only owns selection when the equipped weapon is at least the 魂晶
@@ -1029,27 +1146,59 @@ public sealed class RelicController
             }
             else if (completedStage == RelicStage.Atma && activeNote == 0)
             {
-                // Atma weapon equipped but NO Trials of the Braves book yet -> the Animus stage begins
-                // by buying the FIRST book from G'Jusana (Mor Dhona); the book is granted and becomes
-                // the active Relic Note on purchase, then the book work fills it. Same auto-buy
-                // machinery as the next-book path above, with completedBook 0 (BuyRelicBookExecutor
-                // reads the live note itself and buys NextBook(0) = book 1); BuildBuyBookObjective(0)
-                // completes when the active Relic Note advances past 0.
-                var (firstBook, _) = Data.AnimusBookData.NextBook(0);
-                if (firstBook != 0 && Data.AnimusBookData.GJusanaNpcId != 0)
+                // First weapon ever: one-time intro quest "黄道文书" (66972: Jalzahn -> Rowena -> G'Jusana)
+                // must be completed before G'Jusana sells Trials of the Braves books.
+                if (!GameState.IsQuestComplete(66972u))
                 {
-                    DebugLog.Info("魂晶 weapon equipped, no book yet: auto-buying the first 黄道文书 book from G'Jusana (摩杜纳).");
-                    pool = new List<RelicObjective> { BuildBuyBookObjective(0, firstBook) };
-                    // This weapon is starting its book run -> a later complete last-book note is "books
-                    // done" (manual Animus enhancement), not a fresh stale note to wrap.
-                    AnimusWrapWeaponId = GameState.EquippedRelicItemId();
+                    DebugLog.Info("首次进入魂灵阶段：自动完成一次性开启任务「黄道文书」（66972）。");
+                    pool = new List<RelicObjective>
+                    {
+                        BuildStageQuestObjective(RelicStage.Animus, 66972u, "黄道文书"),
+                    };
                 }
                 else
                 {
-                    StopWith("已装备魂晶武器：请从 摩杜纳 " +
-                                  "的古·茱萨娜购买第一本黄道文书并装备，然后 /relic start。" +
-                                  "（自动购买无法解析古·茱萨娜或第一本书的行。）");
-                    return;
+                    // Atma weapon equipped and 66972 complete, no book yet -> auto-buy the FIRST book from G'Jusana.
+                    var (firstBook, _) = Data.AnimusBookData.NextBook(0);
+                    if (firstBook != 0 && Data.AnimusBookData.GJusanaNpcId != 0)
+                    {
+                        DebugLog.Info("魂晶 weapon equipped, no book yet: auto-buying the first 黄道文书 book from G'Jusana (摩杜纳).");
+                        pool = new List<RelicObjective> { BuildBuyBookObjective(0, firstBook) };
+                        AnimusWrapWeaponId = GameState.EquippedRelicItemId();
+                    }
+                    else
+                    {
+                        StopWith("已装备魂晶武器：请从 摩杜纳 " +
+                                      "的古·茱萨娜购买第一本黄道文书并装备，然后 /relic start。" +
+                                      "（自动购买无法解析古·茱萨娜或第一本书的行。）");
+                        return;
+                    }
+                }
+            }
+
+            // Novus stage first-weapon intro quests: before Alexandrite/Sphere Scroll work can start on
+            // the very first relic, complete "天球的光芒" (66998: Jalzahn -> Rowena -> Hubairtin) and
+            // advance "新星璀璨" (67000: Hubairtin -> Jalzahn) to seq 255.
+            // Note: when completedStage == RelicStage.Animus, `advanced` already excludes Animus books
+            // (o.Stage > Animus), so the book branch above only advances to post-Animus work; guarding
+            // with !ShouldWorkBaseRelic() ensures this also never overrides an active base-relic quest.
+            if (completedStage == RelicStage.Animus && !BaseRelicState.ShouldWorkBaseRelic())
+            {
+                if (!GameState.IsQuestComplete(66998u))
+                {
+                    DebugLog.Info("首次进入新星阶段：自动完成一次性开启任务「天球的光芒」（66998）。");
+                    pool = new List<RelicObjective>
+                    {
+                        BuildStageQuestObjective(RelicStage.Novus, 66998u, "天球的光芒"),
+                    };
+                }
+                else if (!GameState.IsQuestComplete(67000u) && GameState.QuestSequence(67000u) < 255)
+                {
+                    DebugLog.Info("首次进入新星阶段：自动推进任务「新星璀璨」（67000）至天球书卷注入阶段。");
+                    pool = new List<RelicObjective>
+                    {
+                        BuildStageQuestObjective(RelicStage.Novus, 67000u, "新星璀璨", stopAtSequence: 255),
+                    };
                 }
             }
 
@@ -1072,7 +1221,7 @@ public sealed class RelicController
                 // the Atma stage because Auto filters the pool to stages ABOVE the completed one
                 // and a bare base relic already reads RelicStage.Relic; its ZenithTraded priority
                 // sorts it ahead of the 12 atma farms, which cannot progress until it is done.
-                if (BaseRelicState.NeedsZenithFor(BaseRelicState.ActiveRelicJob()))
+                if (BaseRelicState.EquippedNeedsZenith() || GameState.ActiveJobHasBareBaseRelic())
                 {
                     var zenith = pool.FirstOrDefault(o => o.Completion.Kind == CompletionKind.ZenithTraded);
                     if (zenith != null)
@@ -1081,12 +1230,22 @@ public sealed class RelicController
                     }
                     else
                     {
-                        StopWith("初始古武已完成，但已装备的武器尚未升级为天极，" +
+                        StopWith("初始古武已完成，但武器尚未全部升级为天极，" +
                                       "且天极升级目标无法加载（请运行 /relic reload）。请" +
                                       "在 盖罗尔特 旁的冶炼炉（林场水车, 黑衣森林北部林区）用它 + 3 个" +
                                       "萨维奈灵药进行兑换——参见主窗口的天极指引——然后 /relic start。");
                         return;
                     }
+                }
+                else if (!GameState.IsQuestComplete(66971u))
+                {
+                    // First weapon ever: one-time Atma intro quest "寻找英雄的武器" (66971: Gerolt -> Jalzahn)
+                    // must be completed before Atmas can drop from FATEs or Jalzahn offers Atma enhancement.
+                    DebugLog.Info("首次进入魂晶阶段：自动完成一次性开启任务「寻找英雄的武器」（66971）。");
+                    pool = new List<RelicObjective>
+                    {
+                        BuildStageQuestObjective(RelicStage.Atma, 66971u, "寻找英雄的武器"),
+                    };
                 }
                 else
                 {
@@ -1124,14 +1283,37 @@ public sealed class RelicController
             // dungeons run via AutoDuty and complete when their drop (a Key Item) is in the bag.
             if (completedStage == RelicStage.Nexus)
             {
-                // Take EVERY outstanding stage quest before touching a dungeon. The four material
-                // quests run simultaneously and each one adds its own dungeons, so accepting them all
-                // up front maximises what is runnable and saves trickling back to Mor Dhona between
-                // batches. It also closes an ordering trap that made this worse than "lazy": the moment
-                // one material quest is accepted at a sequence that requests a dungeon, that dungeon
-                // fills the pool and the accept branch is never reached again -- so with the accept
-                // check last, "A Treasured Mother" (last in the order) was never picked up at all.
-                if (TrySelectBravesAccept() is { } accept)
+                // First weapon ever: the umbrella quest "踏上黄道的征途" (65892: Jalzahn -> Gerolt -> Jalzahn)
+                // MUST BE COMPLETED before the four repeatable material quests are offered.
+                if (!BravesStageSatisfied() && !GameState.IsQuestComplete(65892u))
+                {
+                    DebugLog.Info("黄道阶段：自动完成一次性开启任务「踏上黄道的征途」（65892）。");
+                    pool = new List<RelicObjective>
+                    {
+                        BuildStageQuestObjective(RelicStage.Braves, 65892u, Data.BravesData.QuestZodiac),
+                    };
+                }
+                // All four material quest rewards are banked in bags -> run the stage finisher!
+                // First weapon ever: complete Gerolt's one-time quest "大器晚成" (65897).
+                // Repeat weapons: use Jalzahn's "再铸“黄道武器”" enhancement.
+                else if (!BravesStageSatisfied() && AllBravesQuestsDelivered())
+                {
+                    if (!GameState.IsQuestComplete(65897u))
+                    {
+                        DebugLog.Info("黄道：4 项材料任务奖励已齐备，首次黄道武器自动执行「大器晚成」（65897，盖罗尔特）。");
+                        pool = new List<RelicObjective>
+                        {
+                            BuildStageQuestObjective(RelicStage.Braves, 65897u, "大器晚成", unequipStage: RelicStage.Nexus),
+                        };
+                    }
+                    else
+                    {
+                        DebugLog.Info("黄道：4 项材料任务奖励已齐备，重复武器自动前往加尔赞「再铸“黄道武器”」。");
+                        pool = new List<RelicObjective> { BuildBravesUpgradeObjective() };
+                    }
+                }
+                // Take EVERY outstanding stage quest before touching a dungeon.
+                else if (TrySelectBravesAccept() is { } accept)
                 {
                     DebugLog.Info($"黄道: {accept.DisplayName}.");
                     pool = new List<RelicObjective> { accept };
@@ -1177,6 +1359,26 @@ public sealed class RelicController
                               "——四个可以同时进行），引擎会执行当前被请求的任何副本。" + BravesAcceptBlockedGuidance() + SkippedStepGuidance());
                         return;
                     }
+                }
+            }
+
+            // Zeta (il135) stage gate:
+            //   1. First weapon ever: complete "力量觉醒" (66096: Jalzahn -> Remon) before Mahatma farming.
+            //   2. Once all 12 Mahatma are charged: automatically perform "让“黄道武器”觉醒" at Jalzahn!
+            if (completedStage == RelicStage.Braves)
+            {
+                if (!GameState.IsQuestComplete(66096u))
+                {
+                    DebugLog.Info("首次进入究极（本我）阶段：自动完成一次性开启任务「力量觉醒」（66096）。");
+                    pool = new List<RelicObjective>
+                    {
+                        BuildStageQuestObjective(RelicStage.Zeta, 66096u, "力量觉醒"),
+                    };
+                }
+                else if (GameState.IsZetaFarmComplete())
+                {
+                    DebugLog.Info("究极：12 个圣魂均已充满，自动前往加尔赞「让“黄道武器”觉醒」。");
+                    pool = new List<RelicObjective> { BuildZetaUpgradeObjective() };
                 }
             }
         }
@@ -1303,6 +1505,13 @@ public sealed class RelicController
             _state = State.RunStep;
             return;
         }
+
+        // Cross-world book FATE scanning: when ONLY book FATE slots remain and every one of them has
+        // already been checked on this world without spawning, hop to another same-DC public world
+        // via Lifestream instead of idling here. Returns true when a hop was started, in which case
+        // the controller must not select an objective this tick.
+        if (TryStartBookFateWorldHop())
+            return;
 
         // Authored Atma/Books run order: enemies, then leves, then dungeons, then FATEs.
         // FATEs are gated on the FATE actually being active, so they go last (both here
@@ -2076,9 +2285,10 @@ public sealed class RelicController
     // The first objective in `pool` that is a book FATE slot in `territory` whose FATE is actually
     // running with enough time left to reach and clear it. Shared by both arms above so "is this
     // FATE worth diverting to" is decided in exactly one place.
-    private static RelicObjective? FindActiveFateInZone(IReadOnlyList<RelicObjective> pool, uint territory)
+    private RelicObjective? FindActiveFateInZone(IReadOnlyList<RelicObjective> pool, uint territory)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var minRemaining = CoLocatedFateMinRemainingSeconds();
         foreach (var o in pool)
         {
             if (o.Completion.Kind != CompletionKind.FateSlot || o.Territory != territory)
@@ -2095,11 +2305,380 @@ public sealed class RelicController
             // (the observed pair of back-to-back "already finished on arrival" rotations).
             if (fate.Progress >= 100)
                 continue;
-            if (fate.StartTimeEpoch + fate.Duration - now <= FateMinRemainingSeconds)
+            // Remaining-time threshold: 0 = take any running FATE; otherwise require strictly more
+            // than the configured minutes left (invalid/missing timestamps are treated as eligible).
+            if (minRemaining > 0 && fate.StartTimeEpoch > 0 && fate.Duration > 0
+                && fate.StartTimeEpoch + fate.Duration - now <= minRemaining)
                 continue;
             return o;
         }
         return null;
+    }
+
+    // ---- Cross-world book FATE scanning (Lifestream) ----
+
+    private void ResetWorldHopState()
+    {
+        _worldHopTargetId = 0;
+        _worldHopTargetName = string.Empty;
+        _worldHopStartedAt = 0;
+        _worldHopLastIssueAt = 0;
+        _worldHopArrivedAt = 0;
+        _worldHopGroundStartedAt = 0;
+        _worldHopIssued = false;
+        _worldHopSawBusy = false;
+        _worldHopIssueRetries = 0;
+        _worldHopDefendId = 0;
+        _activeWorldHopStatus = string.Empty;
+    }
+
+    private static uint CurrentWorldId()
+    {
+        var player = Plugin.ObjectTable.LocalPlayer;
+        return player == null ? 0u : player.CurrentWorld.RowId;
+    }
+
+    private static string CurrentWorldName()
+    {
+        var player = Plugin.ObjectTable.LocalPlayer;
+        if (player == null || player.CurrentWorld.ValueNullable is not { } world)
+            return string.Empty;
+        return world.Name.ExtractText();
+    }
+
+    private static bool IsPublicWorld(World w)
+    {
+        if (w.IsPublic)
+            return true;
+        if (w.RowId is > 1000 and < 2000 && w.UserType == 101)
+            return true;
+        if (w.RowId > 2000 && w.UserType == 201)
+            return true;
+        return false;
+    }
+
+    // Every public world in the CURRENT data center (the player's current world's DC).
+    private List<(uint Id, string Name)> GetSameDcPublicWorlds(out uint dcId)
+    {
+        dcId = 0;
+        var result = new List<(uint, string)>();
+        var player = Plugin.ObjectTable.LocalPlayer;
+        if (player == null || player.CurrentWorld.ValueNullable is not { } current)
+            return result;
+        dcId = current.DataCenter.RowId;
+        if (dcId == 0)
+            return result;
+        try
+        {
+            foreach (var w in Plugin.DataManager.GetExcelSheet<World>())
+            {
+                if (w.RowId == 0 || w.DataCenter.RowId != dcId || !IsPublicWorld(w))
+                    continue;
+                var name = w.Name.ExtractText().Trim();
+                if (name.Length != 0)
+                    result.Add((w.RowId, name));
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Warn($"跨服巡查 FATE：读取服务器列表失败：{ex.Message}");
+        }
+        return result;
+    }
+
+    private int BookFateWaitSeconds(RelicObjective obj, bool worldHopScan)
+    {
+        if (worldHopScan)
+        {
+            var minutes = Math.Clamp(_ctx.Config.WorldHopWaitMinutes, 0, 15);
+            return minutes > 0 ? minutes * 60 : FirstPassFateCheckSeconds;
+        }
+        if (_fateCheckedTick.ContainsKey(obj.Id))
+            return _ctx.Config.FateRotateSeconds;
+        return FirstPassFateCheckSeconds;
+    }
+
+    private bool RefreshWorldHopScanActive(bool force)
+    {
+        var tick = Environment.TickCount64;
+        if (!force && tick - _lastWorldHopScanCheckAt < 500)
+            return _worldHopScanActive;
+        _lastWorldHopScanCheckAt = tick;
+        _worldHopScanActive = _ctx.Config.AutoWorldHopForBookFates
+                              && _ctx.Config.EnableLifestream
+                              && _ctx.Lifestream.CanWorldHop
+                              && GetOnlyRemainingBookFates().Count > 0;
+        if (_worldHopScanActive)
+        {
+            var world = CurrentWorldId();
+            if (world != 0)
+                _worldHopVisitedInCycle.Add(world);
+            if (_worldHopTotalWorlds == 0)
+                _worldHopTotalWorlds = GetSameDcPublicWorlds(out _).Count;
+        }
+        return _worldHopScanActive;
+    }
+
+    // Mark same-zone book FATEs that are absent from the FATE table (and have no prerequisite spawner)
+    // as checked on this world, so the world hop does not wait a full window at each one.
+    private void MarkSameZoneUnspawnedFatesChecked(uint territory)
+    {
+        if (territory == 0)
+            return;
+        var activeNote = GameState.ActiveRelicNoteId();
+        if (activeNote == 0)
+            return;
+        foreach (var o in _objectives)
+        {
+            if (o.Completion.Kind != CompletionKind.FateSlot || o.Book != activeNote
+                || o.Territory != territory || IsObjectiveComplete(o))
+                continue;
+            var fateId = FateIdOf(o);
+            if (fateId == 0 || Steps.Fates.ById((ushort)fateId) != null)
+                continue;
+            var prereq = Data.BraveBookPositions.PrerequisiteFate(fateId);
+            if (prereq == 0
+                || (Steps.Fates.ById((ushort)prereq) == null
+                    && Data.BraveBookPositions.SpawnerNpcForFate(prereq) == null))
+            {
+                _fatesCheckedOnWorld.Add(o.Id);
+            }
+        }
+    }
+
+    private bool TryStartBookFateWorldHop()
+    {
+        if (!_ctx.Config.AutoWorldHopForBookFates || !_ctx.Config.EnableLifestream || !_ctx.Lifestream.CanWorldHop)
+            return false;
+        if (InInstance())
+            return false;
+        var remaining = GetOnlyRemainingBookFates();
+        if (remaining.Count == 0)
+            return false;
+        var world = CurrentWorldId();
+        if (world == 0)
+            return false;
+        if (_checkedWorldId != world)
+        {
+            _checkedWorldId = world;
+            _fatesCheckedOnWorld.Clear();
+            return false;
+        }
+        foreach (var o in remaining)
+            if (!_fatesCheckedOnWorld.Contains(o.Id))
+                return false;
+        var tick = Environment.TickCount64;
+        _worldHopVisitedInCycle.Add(world);
+        if (!TryPickNextWorldToHop(world, out var targetId, out var targetName))
+        {
+            DebugLog.Warn("跨服巡查 FATE：当前大区没有其他可跨服前往的服务器，将在本服继续轮换等待。");
+            _fatesCheckedOnWorld.Clear();
+            return false;
+        }
+        _activeExecutor?.Stop(_ctx);
+        _activeExecutor = null;
+        _ctx.FateWaitElapsedMs = 0;
+        _ctx.Navmesh.Stop();
+        _ctx.Rotation.Disable();
+        _worldHopTargetId = targetId;
+        _worldHopTargetName = targetName;
+        _worldHopStartedAt = tick;
+        _worldHopLastIssueAt = 0;
+        _worldHopArrivedAt = 0;
+        _worldHopGroundStartedAt = 0;
+        _worldHopIssued = false;
+        _worldHopSawBusy = false;
+        _worldHopIssueRetries = 0;
+        _worldHopDefendId = 0;
+        var cycle = _worldHopTotalWorlds > 1 ? $"（本轮已查 {_worldHopVisitedInCycle.Count}/{_worldHopTotalWorlds} 服）" : string.Empty;
+        _activeWorldHopStatus = "跨服巡查 FATE：准备通过 Lifestream 前往 " + targetName + cycle + "…";
+        DebugLog.Info($"黄道文书仅剩 {remaining.Count} 个 FATE 且当前服「{CurrentWorldName()}」均未刷新，" +
+                      $"调用 Lifestream 跨服前往「{targetName}」（id={targetId}）{cycle}。");
+        return true;
+    }
+
+    private bool TryPickNextWorldToHop(uint currentWorldId, out uint targetId, out string targetName)
+    {
+        targetId = 0;
+        targetName = string.Empty;
+        var sameDc = GetSameDcPublicWorlds(out _);
+        if (sameDc.Count <= 1)
+            return false;
+        _worldHopTotalWorlds = sameDc.Count;
+        var candidates = new List<(uint Id, string Name)>();
+        var visitable = new List<(uint Id, string Name)>();
+        foreach (var w in sameDc)
+        {
+            if (w.Id == currentWorldId)
+                continue;
+            candidates.Add(w);
+            if (_ctx.Lifestream.CanVisitSameDC(w.Name))
+                visitable.Add(w);
+        }
+        var pool = visitable.Count > 0 ? visitable : candidates;
+        if (pool.Count == 0)
+            return false;
+        var allowed = new HashSet<uint>(pool.Select(w => w.Id));
+        _worldHopVisitedInCycle.Add(currentWorldId);
+        while (_worldHopQueue.Count > 0)
+        {
+            var next = _worldHopQueue.Dequeue();
+            if (next.Id != currentWorldId && allowed.Contains(next.Id) && !_worldHopVisitedInCycle.Contains(next.Id))
+            {
+                targetId = next.Id;
+                targetName = next.Name;
+                return true;
+            }
+        }
+        var fresh = pool.Where(w => !_worldHopVisitedInCycle.Contains(w.Id)).ToList();
+        if (fresh.Count == 0)
+        {
+            _worldHopVisitedInCycle.Clear();
+            _worldHopVisitedInCycle.Add(currentWorldId);
+            fresh = new List<(uint Id, string Name)>(pool);
+            DebugLog.Info($"跨服巡查 FATE：已完成本大区全部 {sameDc.Count} 个服务器的一轮巡查，开始新一轮不重复巡查。");
+        }
+        // Shuffle (Fisher-Yates) so each cycle visits the same-DC worlds in a fresh order.
+        for (var i = fresh.Count - 1; i > 0; i--)
+        {
+            var j = Random.Shared.Next(i + 1);
+            (fresh[i], fresh[j]) = (fresh[j], fresh[i]);
+        }
+        for (var i = 1; i < fresh.Count; i++)
+            _worldHopQueue.Enqueue(fresh[i]);
+        targetId = fresh[0].Id;
+        targetName = fresh[0].Name;
+        return true;
+    }
+
+    private void TickWorldHop()
+    {
+        var tick = Environment.TickCount64;
+        if (!_ctx.Config.AutoWorldHopForBookFates)
+        {
+            _ctx.Lifestream.Abort();
+            DebugLog.Info("跨服巡查 FATE：开关已关闭，取消跨服并返回本服轮换。");
+            ResetWorldHopState();
+            _fatesCheckedOnWorld.Clear();
+            _state = State.SelectObjective;
+            return;
+        }
+        var busy = _ctx.Lifestream.IsBusy();
+        if (busy)
+            _worldHopSawBusy = true;
+        var zoning = Plugin.Condition[ConditionFlag.BetweenAreas]
+                     || Plugin.Condition[ConditionFlag.BetweenAreas51]
+                     || Plugin.ObjectTable.LocalPlayer == null;
+        if (!zoning && !busy && CurrentWorldId() == _worldHopTargetId)
+        {
+            if (_worldHopArrivedAt == 0)
+                _worldHopArrivedAt = tick;
+            _activeWorldHopStatus = "跨服巡查 FATE：已抵达 " + _worldHopTargetName + "，准备传送到目标地图检查 FATE…";
+            if (tick - _worldHopArrivedAt >= WorldHopSettleMs)
+            {
+                _worldHopVisitedInCycle.Add(_worldHopTargetId);
+                DebugLog.Info($"跨服巡查 FATE：已抵达「{_worldHopTargetName}」（本轮 {_worldHopVisitedInCycle.Count}/{_worldHopTotalWorlds}），" +
+                              "开始传送至目标地图检查剩余秘典 FATE。");
+                _checkedWorldId = _worldHopTargetId;
+                _fatesCheckedOnWorld.Clear();
+                _fateCheckedTick.Clear();
+                ResetWorldHopState();
+                _state = State.SelectObjective;
+            }
+            return;
+        }
+        _worldHopArrivedAt = 0;
+        if (tick - _worldHopStartedAt >= WorldHopTimeoutMs)
+        {
+            DebugLog.Warn($"跨服巡查 FATE：前往「{_worldHopTargetName}」超时（{WorldHopTimeoutMs / 1000}s），中止并跳过该服务器。");
+            _ctx.Lifestream.Abort();
+            _worldHopVisitedInCycle.Add(_worldHopTargetId);
+            _fatesCheckedOnWorld.Clear();
+            ResetWorldHopState();
+            _state = State.SelectObjective;
+            return;
+        }
+        if (!_worldHopIssued)
+        {
+            if (zoning || busy)
+                return;
+            if (GetOnlyRemainingBookFates().Count == 0)
+            {
+                ResetWorldHopState();
+                _state = State.SelectObjective;
+                return;
+            }
+            if (Plugin.Condition[ConditionFlag.InCombat])
+            {
+                _activeWorldHopStatus = "跨服巡查 FATE：等待脱战后前往 " + _worldHopTargetName + "…";
+                Steps.Combat.CombatAssist.DefendSelf(_ctx, ref _worldHopDefendId);
+                return;
+            }
+            _worldHopDefendId = 0;
+            if (Plugin.Condition[ConditionFlag.InFlight]
+                || (Plugin.Condition[ConditionFlag.Mounted] && !Steps.Combat.Mount.IsGrounded()))
+            {
+                if (_worldHopGroundStartedAt == 0)
+                {
+                    _worldHopGroundStartedAt = tick;
+                    _ctx.Landing.Reset();
+                }
+                if (tick - _worldHopGroundStartedAt < WorldHopGroundTimeoutMs)
+                {
+                    _activeWorldHopStatus = "跨服巡查 FATE：正在落地，准备前往 " + _worldHopTargetName + "…";
+                    var near = Plugin.ObjectTable.LocalPlayer?.Position ?? Vector3.Zero;
+                    Steps.Combat.Mount.EnsureGrounded(_ctx, near, out _);
+                    return;
+                }
+                Steps.Combat.Mount.EnsureDismounted();
+            }
+            _ctx.Navmesh.Stop();
+            _ctx.Rotation.Disable();
+            var ok = _ctx.Lifestream.ChangeWorld(_worldHopTargetId, _worldHopTargetName);
+            _worldHopIssued = true;
+            _worldHopLastIssueAt = tick;
+            var cycle = _worldHopTotalWorlds > 1 ? $"（本轮已查 {_worldHopVisitedInCycle.Count}/{_worldHopTotalWorlds} 服）" : string.Empty;
+            _activeWorldHopStatus = "跨服巡查 FATE：正在通过 Lifestream 前往 " + _worldHopTargetName + cycle + "…";
+            DebugLog.Info($"跨服巡查 FATE：Lifestream.ChangeWorld('{_worldHopTargetName}', {_worldHopTargetId}) -> {ok}");
+        }
+        else if (!zoning && !busy && !_worldHopSawBusy && tick - _worldHopLastIssueAt >= WorldHopRetryMs)
+        {
+            if (_worldHopIssueRetries < 2)
+            {
+                _worldHopIssueRetries++;
+                _worldHopIssued = false;
+                DebugLog.Verbose($"跨服巡查 FATE：Lifestream 未响应，重试前往「{_worldHopTargetName}」（{_worldHopIssueRetries}/2）。");
+            }
+            else
+            {
+                DebugLog.Warn("跨服巡查 FATE：Lifestream 无法前往「" + _worldHopTargetName + "」，跳过该服务器。");
+                _worldHopVisitedInCycle.Add(_worldHopTargetId);
+                _fatesCheckedOnWorld.Clear();
+                ResetWorldHopState();
+                _state = State.SelectObjective;
+            }
+        }
+    }
+
+    // Book FATE objectives that are all that remains unfinished in the active book. Requires the
+    // active book's remaining slots to be ONLY FATE slots, the stage/book-work settings to permit
+    // FATE book work, and the game's own book memory to agree every remaining slot is a FATE.
+    private IReadOnlyList<RelicObjective> GetOnlyRemainingBookFates()
+    {
+        var activeNote = GameState.ActiveRelicNoteId();
+        if (activeNote == 0)
+            return Array.Empty<RelicObjective>();
+        if (_ctx.Config.StageMode == StageSelectionMode.Manual && _ctx.Config.ManualStage != RelicStage.Animus)
+            return Array.Empty<RelicObjective>();
+        if (_ctx.Config.BookWorkMode == BookWorkSelectionMode.Manual
+            && (_ctx.Config.BookWorkKinds & BookWorkKinds.Fates) == 0)
+            return Array.Empty<RelicObjective>();
+        var remaining = BuildIncompleteBookSlots();
+        if (remaining.Count == 0 || remaining.Any(o => o.Completion.Kind != CompletionKind.FateSlot))
+            return Array.Empty<RelicObjective>();
+        if (GameState.IncompleteActiveBookSlots().Any(s => !s.StartsWith("临危受命", StringComparison.Ordinal)))
+            return Array.Empty<RelicObjective>();
+        return remaining;
     }
 
     // ---- Manual book work (main window > Book work) ----
@@ -2235,6 +2814,56 @@ public sealed class RelicController
             Completion = new CompletionCondition { Kind = CompletionKind.RelicNoteAdvanced, Book = completedBook },
         };
 
+    private static RelicObjective BuildStageQuestObjective(
+        RelicStage stage,
+        uint questId,
+        string questName,
+        int stopAtSequence = 0,
+        RelicStage unequipStage = RelicStage.None)
+        => new()
+        {
+            Stage = stage,
+            Id = $"stage-quest-{questId}",
+            DisplayName = $"阶段任务：{questName}",
+            Steps = new List<StepData>
+            {
+                new()
+                {
+                    Type = StepType.StageQuest,
+                    QuestId = questId,
+                    QuestName = questName,
+                    StopAtSequence = stopAtSequence,
+                    UnequipStage = unequipStage,
+                },
+            },
+            Completion = new CompletionCondition
+            {
+                Kind = CompletionKind.StageQuestDone,
+                QuestId = questId,
+                StopAtSequence = stopAtSequence,
+            },
+        };
+
+    private static RelicObjective BuildBravesUpgradeObjective()
+        => new()
+        {
+            Stage = RelicStage.Braves,
+            Id = "braves-upgrade-jalzahn",
+            DisplayName = "黄道武器再铸（加尔赞，林场水车）",
+            Steps = new List<StepData> { new() { Type = StepType.BravesUpgrade } },
+            Completion = new CompletionCondition { Kind = CompletionKind.BravesUpgraded },
+        };
+
+    private static RelicObjective BuildZetaUpgradeObjective()
+        => new()
+        {
+            Stage = RelicStage.Zeta,
+            Id = "zeta-upgrade-jalzahn",
+            DisplayName = "黄道武器觉醒为本我（加尔赞，林场水车）",
+            Steps = new List<StepData> { new() { Type = StepType.ZetaUpgrade } },
+            Completion = new CompletionCondition { Kind = CompletionKind.ZetaUpgraded },
+        };
+
     // Selection priority within a book: enemies, then leves, then dungeons, with FATEs
     // last (spawn-gated). This is the authored Atma/Books order. The Jalzahn Atma upgrade
     // sorts after everything else in its stage so the 12-zone atma farms always run first
@@ -2246,6 +2875,7 @@ public sealed class RelicController
         CompletionKind.LeveSlot => 1,
         CompletionKind.DungeonSlot => 2,
         CompletionKind.FateSlot => 3,
+        CompletionKind.StageQuestDone => 2,
         // The Zenith trade gates the whole Atma stage (the atma FATE farm needs the Zenith weapon
         // equipped), so it sorts ahead of the 12 atma farms (ItemCount = 4) it shares a stage with.
         CompletionKind.ZenithTraded => 3,
@@ -2257,6 +2887,8 @@ public sealed class RelicController
         // 4): the Animus -> Novus enhancement is the last thing in the Novus stage, so the scroll is
         // always full before the trip to Jalzahn is even considered.
         CompletionKind.NovusUpgraded => 5,
+        CompletionKind.BravesUpgraded => 5,
+        CompletionKind.ZetaUpgraded => 5,
         _ => 4,
     };
 
@@ -2326,6 +2958,13 @@ public sealed class RelicController
         }
 
         var step = _objective.Steps[_stepIndex];
+        if (step.Type == StepType.ParticipateFate && step.FateId != 0)
+        {
+            // While the world-hop scan is active, wait the configured WorldHopWaitMinutes at each
+            // FATE (or the short confirm window when it is 0) instead of the normal rotate window.
+            var worldHopScan = RefreshWorldHopScanActive(force: false);
+            _ctx.FateWaitSeconds = BookFateWaitSeconds(_objective, worldHopScan);
+        }
         var status = _activeExecutor.Update(step, _ctx);
 
         switch (status)
@@ -2341,6 +2980,17 @@ public sealed class RelicController
                 // this one; it becomes eligible again once every other FATE is tried.
                 _activeExecutor.Stop(_ctx);
                 _fateCheckedTick[_objective.Id] = Environment.TickCount64;
+                if (_objective.Completion.Kind == CompletionKind.FateSlot)
+                {
+                    var world = CurrentWorldId();
+                    if (world != 0 && world != _checkedWorldId)
+                    {
+                        _checkedWorldId = world;
+                        _fatesCheckedOnWorld.Clear();
+                    }
+                    _fatesCheckedOnWorld.Add(_objective.Id);
+                    MarkSameZoneUnspawnedFatesChecked((uint)Plugin.ClientState.TerritoryType);
+                }
                 DebugLog.Verbose($"Rotating off '{_objective.DisplayName}'; re-selecting");
                 _state = State.SelectObjective;
                 return;
@@ -2355,6 +3005,8 @@ public sealed class RelicController
             case ExecutorStatus.Complete:
                 DebugLog.Verbose($"Step {_stepIndex + 1}/{_objective.Steps.Count} ({step.Type}) complete");
                 _activeExecutor.Stop(_ctx);
+                if (_objective.Completion.Kind == CompletionKind.FateSlot)
+                    _fatesCheckedOnWorld.Remove(_objective.Id);
                 _consecutiveFailures = 0; // real progress; clear the backoff counter
                 _lastFailedObjectiveId = string.Empty;
                 _stepIndex++;
@@ -2526,11 +3178,14 @@ public sealed class RelicController
         // Book-FATE wait window for this attempt: on the FIRST pass through a book's FATEs (this one
         // has not rotated off yet this run, so it is not in _fateCheckedTick) only glance briefly and
         // move to the next in order; on later passes wait the full configured window (default 120s)
-        // for it to spawn. Left at 0 for non-FATE steps and the Atma "any FATE" mode (which ignores it
-        // and never rotates), so the executor falls back to Config.FateRotateSeconds there.
+        // for it to spawn. While the cross-world scan is active the window comes from
+        // WorldHopWaitMinutes instead. Left at 0 for non-FATE steps and the Atma "any FATE" mode
+        // (which ignores it and never rotates), so the executor falls back to Config.FateRotateSeconds.
+        var worldHopScan = RefreshWorldHopScanActive(force: true);
         _ctx.FateWaitSeconds = step.Type == StepType.ParticipateFate && step.FateId != 0
-            ? (_fateCheckedTick.ContainsKey(_objective.Id) ? _ctx.Config.FateRotateSeconds : FirstPassFateCheckSeconds)
+            ? BookFateWaitSeconds(_objective, worldHopScan)
             : 0;
+        _ctx.FateWaitElapsedMs = 0;
 
         DebugLog.Verbose($"Begin step {_stepIndex + 1}/{_objective.Steps.Count}: {step.Type}");
         exec.Start(step, _ctx);
@@ -2617,10 +3272,26 @@ public sealed class RelicController
                     ? GameState.HeldRelicPieceCount(RelicStage.Nexus) >= 2
                     : GameState.HeldRelicPieceCount(RelicStage.Nexus) >= 1
                       || GameState.EquippedRelicStage() >= RelicStage.Nexus,
-            // The Furnace trade is done once a "<base> 天极" weapon is in the hands. The base and
-            // Zenith forms are both RelicStage.Relic (the enum has no Zenith tier), so the stage read
-            // cannot tell them apart -- the item id is the only thing that can.
-            CompletionKind.ZenithTraded => Data.RelicWeaponStages.IsZenithWeapon(GameState.EquippedRelicItemId()),
+            // The Furnace trade is done once no bare base relic remains for the active job and a
+            // Zenith weapon is equipped/held (handles Paladin sword + shield pair).
+            CompletionKind.ZenithTraded =>
+                !GameState.ActiveJobHasBareBaseRelic()
+                && (Data.RelicWeaponStages.IsZenithWeapon(GameState.EquippedRelicItemId())
+                    || GameState.EquippedRelicStage() >= RelicStage.Atma),
+            CompletionKind.StageQuestDone =>
+                c.QuestId != 0
+                && (GameState.IsQuestComplete(c.QuestId)
+                    || (c.StopAtSequence > 0 && GameState.QuestSequence(c.QuestId) >= c.StopAtSequence)),
+            CompletionKind.BravesUpgraded =>
+                BaseRelicState.ActiveRelicJob() == RelicJob.Paladin
+                    ? GameState.HeldRelicPieceCount(RelicStage.Braves) >= 2
+                    : GameState.HeldRelicPieceCount(RelicStage.Braves) >= 1
+                      || GameState.EquippedRelicStage() >= RelicStage.Braves,
+            CompletionKind.ZetaUpgraded =>
+                BaseRelicState.ActiveRelicJob() == RelicJob.Paladin
+                    ? GameState.HeldRelicPieceCount(RelicStage.Zeta) >= 2
+                    : GameState.HeldRelicPieceCount(RelicStage.Zeta) >= 1
+                      || GameState.EquippedRelicStage() >= RelicStage.Zeta,
             CompletionKind.MahatmaGauge => GameState.IsZetaFarmComplete(),
             // Animus book auto-advance: done once the active book is no longer the finished one. Uses
             // "different", not "greater", because a repeat-relic restart wraps from the last book (9)

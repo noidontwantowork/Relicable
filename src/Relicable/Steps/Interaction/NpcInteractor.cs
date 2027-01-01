@@ -114,11 +114,10 @@ internal sealed class NpcInteractor
             return _phase;
         }
 
-        // A quest hand-over window ("Request" / "JournalResult") is progress, not a hang: the player
-        // has to pick the items in it when they are NOT Key Items (the game only auto-fills those),
-        // and the executor above decides how long to wait. Do not let the generic interaction timer
-        // kill the step while that window is up.
-        if (DialogueMenu.IsOpen("Request") || DialogueMenu.IsOpen("JournalResult"))
+        // A quest hand-over window ("Request" / "JournalResult" / "JournalAccept" / item picker)
+        // is progress, not a hang; the executor above decides how long to wait. Do not let the
+        // generic interaction timer kill the step while those windows are up.
+        if (RequestHandOverDriver.IsTurnInWindowOpen())
             _startTicks = Environment.TickCount64;
 
         if (Environment.TickCount64 - _startTicks > OverallTimeoutMs)

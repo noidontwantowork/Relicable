@@ -25,46 +25,32 @@ public sealed class InteractNpcExecutor : ITaskExecutor
     // The quest sequence needs a server round-trip after the conversation closes, so a turn-in
     // judged on the same tick would read as failed every single time, including every success.
     private const long QuestAdvanceGraceMs = 3000;
+    private const long PrepareTimeoutMs = 20_000;
+    private const long PrepareSettleMs = 1200;
+    private const long MissingItemsTimeoutMs = 8000;
 
     private readonly NpcInteractor _npc = new();
+    private readonly RequestHandOverDriver _handOver = new();
 
-    // The equipped weapon slots this step unequipped (0 = main hand, 1 = off hand), so Stop can put
-    // back exactly what it took. Empty when the step did not unequip anything. Reset every Start:
-    // the executor is a reused singleton, so a stale entry would re-equip on an unrelated turn-in.
+    // The equipped weapon slots this step unequipped (item ids), so Stop can put back
+    // anything the conversation did not consume. Reset every Start.
     private readonly System.Collections.Generic.List<uint> _unequipped = new();
 
     // An addon stays visible for a frame or more after a click, so firing every tick double-clicks
     // into whatever replaces it. Same throttle discipline as InteractObjectExecutor's Yes/No.
     private const long DialogCooldownMs = 400;
 
-    // How often to re-scan the armoury for the turn-in weapon and move it into a bag. The CN
-    // client's hand-over list reads the BAGS only, so a weapon that landed in the armoury (a
-    // main-hand swap, or a class weapon that was bought straight into the armoury) must be moved
-    // before Hand Over can enable.
-    private const long TurnInBagThrottleMs = 1000;
-
-    // How often to retry taking the relic off while UnequipRelicFirst is set. The unequip is
-    // blocked during mount / cutscene / combat, so it is retried here rather than once at Start.
-    private const long UnequipRetryMs = 2000;
-
     // When the conversation ended (0 = it has not), so the grace above can be measured.
     private long _dialogueEndedAt;
-    // Throttle + evidence for the hand-over window.
-    private long _lastHandOver;
-    private bool _handedOver;
+    private long _lastMenuPick;
     // Throttle for clicking a plain Talk subtitle (used when TextAdvance is off/slow).
     private long _lastTalkClick;
-    // Throttles for placing the turn-in weapon into a bag and for retrying the unequip (see
-    // EnsureTurnInItemReady / UnequipRelicWeapons).
-    private long _lastBagMove;
-    private long _lastUnequip;
-    // Bags-held count of the turn-in item when this step started (after the buy step, before the
-    // hand-over). The completion prompt can only be trusted once the count has dropped; requiring
-    // "bags empty" is wrong because the player may carry a spare bottle.
-    private int _turnInItemAtStart;
-    // Last set of open dialogue addons seen, logged once per change. A turn-in that does not take
-    // is almost always one whose delivery window nobody drove, and the window is gone by the time
-    // we can tell -- so the chain is captured while it is up.
+    private long _missingSince;
+    private bool _preparing;
+    private long _prepareStartedAt;
+    private long _lastPrepareAttempt;
+    private long _prepareReadySince;
+    // Last set of open dialogue addons seen, logged once per change.
     private string _lastMenuSig = string.Empty;
 
     public void Start(StepData step, ExecutionContext ctx)
@@ -72,23 +58,30 @@ public sealed class InteractNpcExecutor : ITaskExecutor
         if (ctx.Config.EnableTextAdvance)
             ctx.TextAdvance.Enable();
         _npc.Reset();
+        _handOver.Reset();
         _unequipped.Clear();
         _dialogueEndedAt = 0;
         _lastMenuSig = string.Empty;
-        _lastHandOver = 0;
-        _handedOver = false;
-        _lastBagMove = 0;
-        _lastUnequip = 0;
-        _turnInItemAtStart = step.AdvancesQuestFromSequence == 19
-            ? GameState.InventoryCount(Data.NovusData.RadzOilItemId)
-            : 0;
-
-        // The unequip and the move of the turn-in weapon into a bag are driven from Update now, so
-        // they keep retrying while the character is still mounted / between areas / in a cutscene.
+        _lastMenuPick = 0;
+        _lastTalkClick = 0;
+        _missingSince = 0;
+        _prepareStartedAt = Environment.TickCount64;
+        _lastPrepareAttempt = 0;
+        _prepareReadySince = 0;
+        _preparing = NeedsUnequipPreparation(step);
     }
 
     public ExecutorStatus Update(StepData step, ExecutionContext ctx)
     {
+        if (_preparing)
+        {
+            var prep = TickUnequipPreparation(step, ctx);
+            if (prep != ExecutorStatus.Complete)
+                return prep;
+            _preparing = false;
+            _npc.Reset();
+        }
+
         var phase = _npc.Tick(step.NpcDataId, step.Position, ctx);
 
         // Capture the delivery window while it is open (see _lastMenuSig).
@@ -100,56 +93,84 @@ public sealed class InteractNpcExecutor : ITaskExecutor
                 DebugLog.Verbose($"Turn-in (NPC {step.NpcDataId}): menus open -> {sig}");
         }
 
-        // Drive the hand-over window. Only for a step that declares itself a turn-in, so a plain
-        // conversation can never press a delivery button; and the click itself is a no-op unless the
-        // game has enabled it, which it does only once the requested items are in the slots.
-        if (step.AdvancesQuestFromSequence > 0)
+        var questLabel = !string.IsNullOrEmpty(step.QuestName)
+            ? step.QuestName
+            : BaseRelic.BaseRelicState.RelicQuestNameFor(BaseRelic.BaseRelicState.ActiveRelicJob());
+
+        // Drive Request / ContextIconMenu / ContextMenu / SelectYesno / SelectOk / JournalResult /
+        // JournalAccept directly without relying on TextAdvance.
+        var allowTurnInWindows = step.AdvancesQuestFromSequence > 0
+                                 || step.QuestId != 0
+                                 || RequestHandOverDriver.IsTurnInWindowOpen();
+        var windowBusy = allowTurnInWindows && _handOver.Tick(
+            $"Turn-in (NPC {step.NpcDataId})",
+            allowAccept: step.AdvancesQuestFromSequence == 0,
+            allowComplete: true,
+            allowYesNo: true,
+            preferHq: step.PreferHq,
+            handInItemId: TurnInItemIdFor(step));
+
+        // If Request stayed open with Hand Over disabled after multiple slot-fill passes, the
+        // player is missing the required item(s) (or the class weapon has not been melded yet).
+        if (_handOver.AppearsMissingItems)
         {
-            EnsureTurnInItemReady(step);
-            DriveHandOver(step);
+            if (_missingSince == 0)
+                _missingSince = Environment.TickCount64;
+            else if (Environment.TickCount64 - _missingSince >= MissingItemsTimeoutMs)
+            {
+                DebugLog.Warn($"Turn-in (NPC {step.NpcDataId}): 递交窗口已自动尝试填充全部槽位，但「递交」仍不可用" +
+                              "（物品不在背包中、仍在兵装库/装备栏，或职业武器尚未镶嵌魔晶石）。中止本次交付以避免卡死。");
+                return ExecutorStatus.Failed;
+            }
+        }
+        else
+        {
+            _missingSince = 0;
+        }
+
+        // Select the target quest in NPC quest-list menus (Gerolt/Rowena often list multiple quests
+        // or enhancement branches alongside the active relic quest).
+        var now = Environment.TickCount64;
+        if (!windowBusy && !string.IsNullOrEmpty(questLabel) && now - _lastMenuPick >= DialogCooldownMs)
+        {
+            if (DialogueMenu.IsOpen("SelectIconString") && DialogueMenu.SelectByTextSafe("SelectIconString", questLabel))
+                _lastMenuPick = now;
+            else if (DialogueMenu.IsOpen("SelectString") && DialogueMenu.SelectByTextSafe("SelectString", questLabel))
+                _lastMenuPick = now;
         }
 
         // Advance a plain subtitle ourselves. TextAdvance normally does this, but it is a user
         // setting (and can be off), and then a Talk simply parks the step with no error. No-op
-        // whenever a list/confirm owns the screen.
-        if (Environment.TickCount64 - _lastTalkClick >= DialogCooldownMs
+        // whenever a list/confirm/turn-in owns the screen.
+        if (!windowBusy && now - _lastTalkClick >= DialogCooldownMs
             && DialogueMenu.ClickTalkIfIdle())
-            _lastTalkClick = Environment.TickCount64;
+            _lastTalkClick = now;
 
-        // A plain conversation is done when it ends. A TURN-IN is not: see below.
+        // While a turn-in/accept/complete window is still open, keep driving it.
+        if (windowBusy || RequestHandOverDriver.IsTurnInWindowOpen())
+        {
+            _dialogueEndedAt = 0;
+            return ExecutorStatus.InProgress;
+        }
+
+        // A plain conversation is done when it ends. A TURN-IN is not: verify quest advancement.
         if (phase != InteractionPhase.Done || step.AdvancesQuestFromSequence <= 0)
             return ToStatus(phase);
 
-        // The conversation ended. That is not evidence the hand-over happened -- the dialogue
-        // closes either way -- so the witness is the quest itself: it must have moved past the
-        // sequence this step exists to clear. Anything else and the run would mark the ONLY step
-        // that can advance the quest as done, exclude it from selection, and then stop asking the
-        // player to go report to Gerolt by hand.
-        var job = BaseRelic.BaseRelicState.ActiveRelicJob();
-        var liveSeq = BaseRelic.BaseRelicState.RelicQuestSequenceFor(job);
-        // 255 (0xFF) is the game's final/turn-in sequence: the quest parks there for the whole last
-        // hand-over until it actually lands, so "255 > N" is NOT proof the delivery went through.
-        // Treat it as done only once the quest itself is complete; otherwise fall through and keep
-        // retrying instead of marking the only step that can advance the quest as done.
-        var advanced = liveSeq == 255
-            ? GameState.IsQuestComplete(BaseRelic.BaseRelicState.RelicQuestIdFor(job))
-            : liveSeq == 0 || liveSeq > step.AdvancesQuestFromSequence;
-        if (advanced)
+        var liveSeq = step.QuestId != 0
+            ? GameState.QuestSequence(step.QuestId)
+            : BaseRelic.BaseRelicState.RelicQuestSequenceFor(BaseRelic.BaseRelicState.ActiveRelicJob());
+        if (liveSeq > step.AdvancesQuestFromSequence || liveSeq == 0)
             return ExecutorStatus.Complete; // advanced (or the quest finished outright)
 
-        var now = Environment.TickCount64;
         if (_dialogueEndedAt == 0)
             _dialogueEndedAt = now;
         if (now - _dialogueEndedAt < QuestAdvanceGraceMs)
             return ExecutorStatus.InProgress; // the sequence update is still in flight
 
-        var diagQid = BaseRelic.BaseRelicState.RelicQuestIdFor(job);
         DebugLog.Warn($"Turn-in at NPC {step.NpcDataId}: the conversation ended but the relic quest is " +
                       $"still at sequence {liveSeq} -- the hand-over did not take. Usual causes: the item " +
-                      "is not in your bags, or TextAdvance is not carrying the delivery window. Failing so " +
-                      "the run retries rather than marking the step done and stalling." +
-                      $" [diag] job={job} qid={diagQid} complete={GameState.IsQuestComplete(diagQid)} " +
-                      $"oil={GameState.InventoryCount(Data.NovusData.RadzOilItemId)} seq={liveSeq}" +
+                      "is not in your bags (or class weapon is unmelded)." +
                       (string.IsNullOrEmpty(_lastMenuSig) ? string.Empty : $" Last menus seen: {_lastMenuSig}."));
         return ExecutorStatus.Failed;
     }
@@ -159,93 +180,6 @@ public sealed class InteractNpcExecutor : ITaskExecutor
         if (ctx.Config.EnableTextAdvance)
             ctx.TextAdvance.Disable();
         RestoreRelicWeapons();
-    }
-
-    // Press "Hand Over" on the quest delivery window, then confirm the prompt it raises.
-    //
-    // The confirmation is gated on having actually clicked Hand Over first (_handedOver), the same
-    // guard InteractObjectExecutor puts on its coffer prompt: without it, any unrelated Yes/No that
-    // happened to be up during the walk in would get a blind Yes. Only ever a confirmation of our
-    // own click.
-    private void DriveHandOver(StepData step)
-    {
-        var now = Environment.TickCount64;
-        if (now - _lastHandOver < DialogCooldownMs)
-            return;
-
-        // CN client: the quest-completion prompt (JournalResult, 完成 / 取消) is the last gate. Its
-        // presence is the game's own signal that the turn-in was processed, so press Complete
-        // unconditionally -- the item-state check below is diagnostic only. Blocking on "the bags
-        // still hold a stack" was wrong (a spare bottle is normal) and left the prompt sitting
-        // unclicked forever, which is exactly the reported stuck state.
-        if (DialogueMenu.IsOpen("JournalResult"))
-        {
-            _lastHandOver = now;
-            if (!TurnInItemsConsumed(step))
-                DebugLog.Warn($"[rel diag] JournalResult is up while the turn-in stack is still held " +
-                              $"(oil={GameState.InventoryCount(Data.NovusData.RadzOilItemId)}); " +
-                              "pressing Complete anyway -- the window itself is authoritative.");
-            DialogueMenu.ConfirmJournalResult();
-            DebugLog.Info("Turn-in: confirming the quest completion (JournalResult).");
-            return;
-        }
-
-        // The CN Request window only auto-fills Key Items; a normal deliverable (the quenching oil,
-        // the unfinished relic, a material) has to be sitting in the game's hand-over container
-        // before Hand Over actually takes it. The window's HandIn container comes up EMPTY (verified
-        // live: size=6, all slots id=0), so the item id cannot be read back from it -- it has to come
-        // from the step. Push one matching stack in from the bags first.
-        if (DialogueMenu.IsOpen("Request"))
-        {
-            var demand = TurnInItemIdFor(step);
-            if (demand != 0 && GameState.FillHandInFromBags(demand))
-                DebugLog.Info($"Turn-in: moved item {demand} into the hand-over window.");
-        }
-
-        if (DialogueMenu.HandOverRequest())
-        {
-            _lastHandOver = now;
-            _handedOver = true;
-            DebugLog.Info("Turn-in: handing over the requested items.");
-            return;
-        }
-        // CN client: the actual hand-over confirmation is a two-entry SelectString ("是, 否"), not the
-        // SelectYesno this used to gate on. Answering it is what makes the server consume the items;
-        // without this the prompt timed out and the window "flashed past" with everything still in the
-        // bags. Answered independently of _handedOver because the Request click is often what raised it.
-        if (DialogueMenu.ConfirmSelectStringYes())
-        {
-            _lastHandOver = now;
-            _handedOver = true;
-            DebugLog.Info("Turn-in: confirming the hand-over (SelectString).");
-            return;
-        }
-        if (_handedOver && DialogueMenu.IsOpen("SelectYesno"))
-        {
-            _lastHandOver = now;
-            DialogueMenu.ConfirmYes();
-            DebugLog.Info("Turn-in: confirming the hand-over.");
-        }
-    }
-
-    // The JournalResult prompt is only safe to press once the turn-in items have actually left the
-    // bags. The oil hand-over (sequence 19) is the one we can witness directly from the bag count;
-    // the other turn-ins are weapons, whose removal is reported by the quest sequence instead, so
-    // they are left to the post-dialogue sequence check (Update) rather than gated here.
-    private bool TurnInItemsConsumed(StepData step)
-    {
-        if (step.AdvancesQuestFromSequence == 19)
-        {
-            // The oil stack is the one turn-in we can watch from the bags. A spare bottle in the
-            // bags is normal, so "bags empty" is the wrong test -- the delivery happened once the
-            // held count dropped AND the stack is no longer sitting in the hand-over container.
-            // (The count drop alone fires the moment FillHandInFromBags moves it into HandIn, which
-            // GetInventoryItemCount does not include; requiring HandIn to be empty again is what
-            // separates "moved in" from "the server took it".)
-            return GameState.InventoryCount(Data.NovusData.RadzOilItemId) < _turnInItemAtStart
-                && !GameState.HandInContains(Data.NovusData.RadzOilItemId);
-        }
-        return true;
     }
 
     // What the CN Request window is waiting for. Its HandIn container comes up EMPTY, so the id has
@@ -271,48 +205,106 @@ public sealed class InteractNpcExecutor : ITaskExecutor
         return demand;
     }
 
-    // Move the turn-in weapon out of the armoury and into a bag before driving the delivery window.
-    //
-    // The CN client's quest hand-over list reads the BAGS only (GameState.MoveRelicsToBags documents
-    // this: a relic left in the armoury makes the confirmation accept and then silently do nothing).
-    // The base-relic weapon turn-ins put the weapon in the armoury -- the melded class weapon lands
-    // there when bought (sequence 3), and a main-hand swap displaces the unfinished relic there
-    // (sequences 11/14) -- so without this move the Request window opens with nothing to hand over,
-    // Hand Over stays disabled, and the step fails and replays. Reported live on "复苏的上古武器"
-    // sequences 3 and 14.
-    private void EnsureTurnInItemReady(StepData step)
+    private bool NeedsUnequipPreparation(StepData step)
     {
         if (step.UnequipRelicFirst)
-            UnequipRelicWeapons();
+            return true;
+        if (step.AdvancesQuestFromSequence == 3 && EquippedClassWeaponSlot() >= 0)
+            return true;
+        return false;
+    }
 
-        // MoveRelicsToBags is self-terminating (once moved, the item is no longer in the armoury),
-        // so the throttle only avoids rescanning the containers every frame.
-        var now = Environment.TickCount64;
-        if (now - _lastBagMove < TurnInBagThrottleMs)
-            return;
-        _lastBagMove = now;
-
+    private static int EquippedClassWeaponSlot()
+    {
         var job = BaseRelic.BaseRelicState.ActiveRelicJob();
-        var moved = 0;
-        if (step.AdvancesQuestFromSequence == Data.ClassWeaponSteps.DeliverSequence)
+        var data = BaseRelic.BaseRelicData.For(job);
+        if (data == null || string.IsNullOrEmpty(data.ClassWeaponName))
+            return -1;
+        var classWeaponId = BaseRelic.BaseRelicCatalog.ItemId(data.ClassWeaponName);
+        if (classWeaponId == 0)
+            return -1;
+        for (ushort slot = 0; slot <= 1; slot++)
+            if (GameState.EquippedWeaponItemId(slot) == classWeaponId)
+                return slot;
+        return -1;
+    }
+
+    private bool HandsFreeForTurnIn(StepData step)
+    {
+        if (step.UnequipRelicFirst)
         {
-            // Sequence 3 delivers the melded CLASS weapon, which is not a relic (IsRelicWeaponId is
-            // false), so it has to be matched by its own item id rather than the relic scan.
-            var weaponId = Data.ClassWeaponSteps.For(job)?.WeaponItemId ?? 0;
-            if (weaponId != 0)
-                moved = GameState.MoveRelicsToBags(id => id == weaponId);
+            for (ushort slot = 0; slot <= 1; slot++)
+            {
+                var id = GameState.EquippedWeaponItemId(slot);
+                if (id != 0 && GameState.IsRelicWeaponId(id))
+                    return false;
+            }
+            return true;
         }
-        else if (step.UnequipRelicFirst)
+        return step.AdvancesQuestFromSequence != 3 || EquippedClassWeaponSlot() < 0;
+    }
+
+    private ExecutorStatus TickUnequipPreparation(StepData step, ExecutionContext ctx)
+    {
+        if (HandsFreeForTurnIn(step))
         {
-            // Sequences 11/14 deliver the unfinished relic, which UnequipRelicWeapons has just taken
-            // off. Filter by job so another job's parked relic is not dragged into the bags.
-            moved = GameState.MoveRelicsToBags(id => GameState.IsRelicWeaponId(id)
-                && (job == RelicJob.None || Data.RelicWeaponStages.JobOf(id) == job));
+            // Ensure any unequipped relic / class weapon is moved from armoury into bags so Request
+            // can always pick it without armoury restrictions.
+            if (step.UnequipRelicFirst)
+                GameState.MoveRelicsToBags(GameState.IsRelicWeaponId);
+            else if (step.AdvancesQuestFromSequence == 3)
+            {
+                var data = BaseRelic.BaseRelicData.For(BaseRelic.BaseRelicState.ActiveRelicJob());
+                var classWeaponId = data == null ? 0u : BaseRelic.BaseRelicCatalog.ItemId(data.ClassWeaponName);
+                if (classWeaponId != 0)
+                    GameState.MoveRelicsToBags(id => id == classWeaponId);
+            }
+
+            if (_prepareReadySince == 0)
+            {
+                _prepareReadySince = Environment.TickCount64;
+                return ExecutorStatus.InProgress;
+            }
+            if (Environment.TickCount64 - _prepareReadySince < PrepareSettleMs)
+                return ExecutorStatus.InProgress;
+            return ExecutorStatus.Complete;
+        }
+        _prepareReadySince = 0;
+
+        if (!Combat.Mount.IsGrounded())
+        {
+            Combat.Mount.EnsureGrounded(ctx, Plugin.ObjectTable.LocalPlayer?.Position ?? default, out _);
+            return ExecutorStatus.InProgress;
         }
 
-        if (moved > 0)
-            DebugLog.Info($"Turn-in: moved {moved} weapon(s) from the armoury to the bags so the " +
-                          "hand-over list can offer them.");
+        var now = Environment.TickCount64;
+        if (Combat.Mount.CanChangeEquipment(ctx, out _) && now - _lastPrepareAttempt >= 900)
+        {
+            _lastPrepareAttempt = now;
+            if (step.UnequipRelicFirst)
+                UnequipRelicWeapons();
+            else
+            {
+                var slot = EquippedClassWeaponSlot();
+                if (slot >= 0)
+                {
+                    var id = GameState.EquippedWeaponItemId((ushort)slot);
+                    if (GameState.TryUnequipWeapon((ushort)slot, out _) is GameState.UnequipResult.Applied or GameState.UnequipResult.Requested)
+                    {
+                        if (!_unequipped.Contains(id))
+                            _unequipped.Add(id);
+                        DebugLog.Info($"Turn-in: unequipped class weapon '{GameState.ItemName(id)}' so it can be handed over.");
+                    }
+                }
+            }
+        }
+
+        if (now - _prepareStartedAt > PrepareTimeoutMs)
+        {
+            DebugLog.Warn("Turn-in: 卸下待交纳武器超时（请确保有备用武器且处于非战斗/非坐骑状态），将继续尝试对话。");
+            return ExecutorStatus.Complete;
+        }
+        return ExecutorStatus.InProgress;
     }
 
     // Take the relic out of both weapon slots so the turn-in UI can list it, recording the stage
@@ -320,14 +312,6 @@ public sealed class InteractNpcExecutor : ITaskExecutor
     // because the Paladin's relic is a pair (Curtana + Holy Shield) and the quest wants both.
     private void UnequipRelicWeapons()
     {
-        // Throttled and re-entrant: this now runs from Update every UnequipRetryMs, so a first
-        // attempt that was blocked (mount / cutscene / combat) is retried once the character
-        // settles, and a successful unequip simply finds no relic equipped on the next pass.
-        var now = Environment.TickCount64;
-        if (now - _lastUnequip < UnequipRetryMs)
-            return;
-        _lastUnequip = now;
-
         var stage = GameState.EquippedRelicStage();
         if (stage == RelicStage.None)
             return; // nothing relic-ish equipped; the turn-in item is already loose in the bags
@@ -340,19 +324,16 @@ public sealed class InteractNpcExecutor : ITaskExecutor
             var id = GameState.EquippedWeaponItemId((ushort)slot);
             if (id == 0 || !GameState.IsRelicWeaponId(id))
                 continue;
-            var result = GameState.TryUnequipWeapon((ushort)slot, out var why);
-            if (result is GameState.UnequipResult.Applied or GameState.UnequipResult.Requested)
+            if (GameState.TryUnequipWeapon((ushort)slot, out _) is GameState.UnequipResult.Applied or GameState.UnequipResult.Requested)
             {
                 if (!_unequipped.Contains(id))
                     _unequipped.Add(id);
                 DebugLog.Info($"Turn-in: unequipped '{GameState.ItemName(id)}' so it can be handed over.");
             }
-            else if (result != GameState.UnequipResult.Blocked)
+            else
             {
-                // Blocked is silent here (TryUnequipWeapon already logged the reason). NoCandidate /
-                // NothingToDo mean the hand-over can never list the weapon, so say so.
-                DebugLog.Warn($"Turn-in: could not unequip '{GameState.ItemName(id)}' ({result} {why}). " +
-                              "The hand-over will not list it -- free a slot and resume.");
+                DebugLog.Warn($"Turn-in: could not unequip '{GameState.ItemName(id)}' (no free armoury or bag " +
+                              "slot?). The hand-over will not list it -- free a slot and resume.");
             }
         }
     }

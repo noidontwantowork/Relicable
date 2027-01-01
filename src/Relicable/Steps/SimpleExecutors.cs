@@ -124,13 +124,17 @@ public sealed class TurnInItemsExecutor : ITaskExecutor
     public StepType Handles => StepType.TurnInItems;
 
     private readonly NpcInteractor _npc = new();
+    private readonly RequestHandOverDriver _handOver = new();
     private int _baseline;
+    private long _lastTalkClick;
 
     public void Start(StepData step, ExecutionContext ctx)
     {
         if (ctx.Config.EnableTextAdvance)
             ctx.TextAdvance.Enable();
         _npc.Reset();
+        _handOver.Reset();
+        _lastTalkClick = 0;
         _baseline = GameState.InventoryCount(step.ItemId);
     }
 
@@ -141,6 +145,17 @@ public sealed class TurnInItemsExecutor : ITaskExecutor
             return ExecutorStatus.Complete;
 
         var phase = _npc.Tick(step.NpcDataId, step.Position, ctx);
+        var windowBusy = _handOver.Tick(
+            $"TurnInItems (NPC {step.NpcDataId})",
+            allowAccept: false,
+            allowComplete: true,
+            allowYesNo: true,
+            preferHq: step.PreferHq,
+            handInItemId: step.ItemId);
+
+        if (!windowBusy && Environment.TickCount64 - _lastTalkClick >= 400 && DialogueMenu.ClickTalkIfIdle())
+            _lastTalkClick = Environment.TickCount64;
+
         return phase == InteractionPhase.Failed ? ExecutorStatus.Failed : ExecutorStatus.InProgress;
     }
 

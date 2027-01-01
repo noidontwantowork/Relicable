@@ -131,16 +131,34 @@ public sealed class BaseRelicWindow : Window
 
     private static void DrawMaterials(PrerequisiteReport r)
     {
-        ImGui.TextDisabled("材料（持有 / 需要）");
+        ImGui.TextDisabled("材料（持有 / 需要，含鞍囊与雇员缓存位置）");
         if (r.Materials.Count == 0)
         {
             ImGui.TextColored(Grey, "选择职业以查看其材料清单。");
             return;
         }
+
+        var itemIds = new System.Collections.Generic.List<uint>();
         foreach (var m in r.Materials)
         {
-            var (glyph, color) = Mark(m.State);
-            ImGui.TextColored(color, $"{glyph}  {m.ItemName}: {m.Total} / {m.Needed}  （背包 {m.InInventory} / 雇员 {m.OnRetainers}）");
+            var id = BaseRelicCatalog.ItemId(m.ItemName);
+            if (id != 0)
+                itemIds.Add(id);
+        }
+        var storage = Data.ItemStorageScanner.ScanItems(itemIds);
+
+        foreach (var m in r.Materials)
+        {
+            var id = BaseRelicCatalog.ItemId(m.ItemName);
+            storage.TryGetValue(id, out var sum);
+            var totalAll = sum != null ? System.Math.Max(m.Total, sum.TotalQuantity) : m.Total;
+            var effectiveState = totalAll >= m.Needed ? RequirementState.Satisfied : m.State;
+            var (glyph, color) = Mark(effectiveState);
+
+            var locText = sum is { HasAny: true }
+                ? sum.FormatLocations()
+                : $"背包 {m.InInventory} / 雇员 {m.OnRetainers}";
+            ImGui.TextColored(color, $"{glyph}  {m.ItemName}: {totalAll} / {m.Needed}  （{locText}）");
             if (!string.IsNullOrEmpty(m.SourceDetail))
                 SubText(m.SourceDetail);
         }

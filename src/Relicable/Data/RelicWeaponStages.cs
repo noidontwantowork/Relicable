@@ -94,6 +94,19 @@ public static class RelicWeaponStages
         return MistCostByBareId.ContainsKey(itemId);
     }
 
+    // All bare (finished, pre-Zenith) base relic item ids for a job (2 for Paladin, 1 for others).
+    public static List<uint> BareBaseRelicIdsFor(RelicJob job)
+    {
+        Ensure();
+        var ids = new List<uint>(2);
+        if (job == RelicJob.None)
+            return ids;
+        foreach (var bareId in MistCostByBareId.Keys)
+            if (JobOf(bareId) == job)
+                ids.Add(bareId);
+        return ids;
+    }
+
     // The Thavnairian Mist this bare base relic's own Furnace trade costs (3 / 2 / 1, see
     // MistCostByBareId), or 0 when the id is not a bare base relic.
     public static int ZenithMistCost(uint itemId)
@@ -200,6 +213,8 @@ public static class RelicWeaponStages
                     MapFirst(itemsByName, stage, unresolved, $"{baseName}{suffix}");
             }
 
+            PopulateStaticJobIds();
+
             if (unresolved.Count > 0)
                 Plugin.Log.Warning(
                     $"Relicable: relic-weapon stage map has {unresolved.Count} unresolved name(s): {string.Join(", ", unresolved)}");
@@ -238,10 +253,52 @@ public static class RelicWeaponStages
         }
     }
 
-    // The job whose relic line an item id belongs to, or None when the id is not a name-derived
-    // relic weapon (the il125 Braves and il135 Zeta finals carry unique names and are recognized
-    // from GameState's own id tables, so they are not job-mapped here). Used by the auto-equip so
-    // it never tries to put another job's relic in your hands.
+    // Verified static item-id -> RelicJob mappings for tiers whose CN names are unique per job
+    // (il125 Braves 9491..9501 and il135 Zeta 10054..10064) plus Novus fallbacks (7863..7872, 9253).
+    private static void PopulateStaticJobIds()
+    {
+        // Novus (il110) fallback job ids
+        JobByItemId[7863u] = RelicJob.Paladin;
+        JobByItemId[7864u] = RelicJob.Monk;
+        JobByItemId[7865u] = RelicJob.Warrior;
+        JobByItemId[7866u] = RelicJob.Dragoon;
+        JobByItemId[7867u] = RelicJob.Bard;
+        JobByItemId[7868u] = RelicJob.WhiteMage;
+        JobByItemId[7869u] = RelicJob.BlackMage;
+        JobByItemId[7870u] = RelicJob.Summoner;
+        JobByItemId[7871u] = RelicJob.Scholar;
+        JobByItemId[7872u] = RelicJob.Paladin; // Holy Shield Novus
+        JobByItemId[9253u] = RelicJob.Ninja;
+
+        // Zodiac Braves (il125): contiguous block 9491..9501
+        JobByItemId[9491u] = RelicJob.Paladin;   // 王者之剑
+        JobByItemId[9492u] = RelicJob.Monk;      // 凯撒之拳
+        JobByItemId[9493u] = RelicJob.Warrior;   // 诸神黄昏
+        JobByItemId[9494u] = RelicJob.Dragoon;   // 朗基努斯之枪
+        JobByItemId[9495u] = RelicJob.Bard;      // 与一之弓
+        JobByItemId[9496u] = RelicJob.WhiteMage; // 涅槃之杖
+        JobByItemId[9497u] = RelicJob.BlackMage; // 莉莉丝之杖
+        JobByItemId[9498u] = RelicJob.Summoner;  // 启示录
+        JobByItemId[9499u] = RelicJob.Scholar;   // 最后的手段
+        JobByItemId[9500u] = RelicJob.Paladin;   // 圣盾埃癸斯
+        JobByItemId[9501u] = RelicJob.Ninja;     // 佐助之刃
+
+        // Zodiac Zeta (il135): contiguous block 10054..10064
+        JobByItemId[10054u] = RelicJob.Paladin;   // 王者之剑·本我
+        JobByItemId[10055u] = RelicJob.Monk;      // 凯撒之拳·本我
+        JobByItemId[10056u] = RelicJob.Warrior;   // 诸神黄昏·本我
+        JobByItemId[10057u] = RelicJob.Dragoon;   // 朗基努斯之枪·本我
+        JobByItemId[10058u] = RelicJob.Bard;      // 与一之弓·本我
+        JobByItemId[10059u] = RelicJob.WhiteMage; // 涅槃之杖·本我
+        JobByItemId[10060u] = RelicJob.BlackMage; // 莉莉丝之杖·本我
+        JobByItemId[10061u] = RelicJob.Summoner;  // 启示录·本我
+        JobByItemId[10062u] = RelicJob.Scholar;   // 最后的手段·本我
+        JobByItemId[10063u] = RelicJob.Paladin;   // 圣盾埃癸斯·本我
+        JobByItemId[10064u] = RelicJob.Ninja;     // 佐助之刃·本我
+    }
+
+    // The job whose relic line an item id belongs to, or None when the id is not a recognized
+    // relic weapon. Covers every tier from base Relic through Braves and Zeta.
     public static RelicJob JobOf(uint itemId)
     {
         Ensure();

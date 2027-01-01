@@ -1,0 +1,15 @@
+{
+  // Nexus stage, before the Light farm. The Novus weapon cannot gather Light until
+  // Jalzahn soulglazes it, so this manual gate stops once per Novus weapon and asks
+  // the player to accept "注入武器的灵魂" and choose 「将“上古武器·新星”绝灵化」.
+  // Paladin: both Curtana and Holy Shield must be soulglazed. The player resumes
+  // with /relic start; the next objective is the real Light farm.
+  "stage": "Nexus",
+  "book": 0,
+  "id": "nexus-soulglaze",
+  "displayName": "绝灵化确认（加尔赞）—— 手动完成后开始刷光",
+  "steps": [
+    { "type": "NexusSoulglaze" }
+  ],
+  "completion": { "kind": "NexusSoulglazed" }
+}

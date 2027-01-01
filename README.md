@@ -4,12 +4,16 @@
 >
 > 本文档以上游 README 的中文本地化整理为基础，并追加本分支（fork）的全部修复记录。
 > 上游 © OmegaJackie，AGPL-3.0。
+>
+> **其他分支（fork）致谢：** 感谢以下分支提供的功能参考与代码引用：
+> - [Shieldhelder/Relicable](https://github.com/Shieldhelder/Relicable)
+> - [Qiolin/Dangdang](https://github.com/Qiolin/Dangdang/)
 
 面向《最终幻想14》**重生之境（A Realm Reborn）黄道古武任务线**的数据驱动自动化引擎，
 以 [Dalamud](https://github.com/goatcorp/Dalamud) 插件形式运行。
 
 Relicable 像你本人一样推进古武：从游戏内存读取真实进度，挑选下一个目标，再通过 IPC
-调度你已经在用的伴生插件——vnavmesh 负责移动，BossMod Reborn 或 Rotation Solver Reborn
+调度你已经在用的伴生插件——vnavmesh 或 Navex 负责移动与寻路，BossMod Reborn 或 Rotation Solver Reborn
 负责战斗，AutoDuty 负责副本，Lifestream 负责城际传送，TextAdvance 负责对话——逐步执行。
 进度不做缓存，每次启动都重新推导，所以过期的状态文件不会让它做出错误判断。
 
@@ -106,6 +110,9 @@ Relicable 调度其他插件，而不是重新实现它们。请从各自仓库�
 
 **可选：**
 
+- **Navex** —— 寻路移动插件，比 vnavmesh 性能更强的寻路移动。安装并启用后，
+  Relicable 会优先调用其原生 `Navex.Move.To` 寻路（含飞行起降过渡与地面回退），
+  未安装或不可用时回退到 vnavmesh。
 - **AutoRetainer** —— 让新星与黄道勇士规划器看到雇员持有的物品，并在 Relicable
   自己操作召唤铃时自动暂停。
 - **Artisan** —— 为基础古武的职业武器步骤生成制作清单。
